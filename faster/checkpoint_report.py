@@ -287,6 +287,17 @@ def collect_all_with_failures(results_directory=RESULTS_DIRECTORY, verbose=True)
     return collected, failures
 
 
+def collect_directories_with_failures(directories, verbose=True):
+    """Collect checkpoints beneath just the requested result directories."""
+    collected = []
+    failures = []
+    for directory in dict.fromkeys(map(os.fspath, directories)):
+        entries, entry_failures = collect_all_with_failures(directory, verbose=verbose)
+        collected.extend(entries)
+        failures.extend(entry_failures)
+    return collected, failures
+
+
 def collect_all(results_directory=RESULTS_DIRECTORY, verbose=True):
     """Load every valid annotated checkpoint in ``results_directory``.
 

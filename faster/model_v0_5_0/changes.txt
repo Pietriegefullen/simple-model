@@ -1,0 +1,40 @@
+( ) biomass formation requires assumption in methods: no N pool, carbon fixation not modeled
+    ( ) needs justification
+( ) no separate bicarbonate (HCO3-) and carbonate (CO3(2-))pools
+    => Gibbs formation energies differ!
+( ) gas withdrawn for measurement (or flush) is disregarded in the model
+    => lassen wir raus, Knoblauch: Mengen sind vernachlässigbar
+    ( ) subtract withdrawn gas at measurement days before computing dissolved.
+        ( ) load amount CO2 in gas sample (micromol CO2 per gdw)
+        ( ) convert to micromol per liter
+        ( ) mechanism to subtract: integrator events?
+            ( ) ask Codex
+( ) H+ is not considered in reactions but would change Delta G.
+
+(x) Acetate has formation Energy for CH3COO-, not CH3COOH
+(x) FeIII reaction has the wrong water coefficient
+(x) raw_incubation uses "CH4 produced", raw_ergaenzung uses "CH4 total".
+    => "CH4 produced" includes some correction and is cumulative
+(x) C_atoms('DOC') is 10/6, why? in reaction, DOC has 1 C atom
+    => C_atoms is used for growth, therefore Fermenters have artificially accelerated growth.
+    => also affects hydrolysis, because both pathways use the same microbe pool
+(x) 2% DOC needs better justification? relevant because it (should) run out.
+    (x) TOC = DOC + other? -> then initial_TOC = (1 - 0.02)*Corg
+(x) review Numerical, fitting and API bugs
+( ) correct Delta G_r^standard for temperature!
+
+( ) inocculated replicas' initial conditions require attention (zero pools are not correct?)
+( ) if TOC == 0, DOC is still produced. (Should never happen?)
+    ( ) add a Warning for TOC == 0?
+( ) fermentation should be inhibited by H2, as is implemented for Acetate?
+( ) Rounded Fe3 and Fe2 formation energies?
+( ) -26 kJ/mol should be reassessed per reaction?
+    => depends on the reaction normalization and assumed energy turnover per reaction.
+
+
+
+====
+
+What is meant by: "The distinction between current methane inventory and cumulative production matters here."?
+
+Fe3 formation energy, what is meant by "The species assignment matters more than the rounding."?

@@ -19,6 +19,7 @@ import argparse
 import math
 import traceback
 from dataclasses import dataclass
+from pathlib import Path
 
 import matplotlib
 
@@ -353,6 +354,26 @@ def sort_checkpoints(checkpoints, field, descending=False):
     return sorted(usable, key=key, reverse=descending) + failures
 
 
+def reload_scope(filters, best_per_run, displayed):
+    """Return displayed run directories when a bounded reload is requested."""
+    if not any(str(value).strip() for value in filters.values()) and not best_per_run:
+        return None
+    return tuple(dict.fromkeys(
+        str(Path(checkpoint.source).parent) for checkpoint in displayed))
+
+
+def merge_reloaded_sources(checkpoints, replacements, directories):
+    """Replace refreshed run directories, retaining unchecked catalogue entries."""
+    directories = {Path(directory) for directory in directories}
+    retained = [checkpoint for checkpoint in checkpoints
+                if Path(checkpoint.source).parent not in directories]
+    usable = [checkpoint for checkpoint in retained + list(replacements)
+              if not is_failed_checkpoint(checkpoint)]
+    failures = [checkpoint for checkpoint in retained + list(replacements)
+                if is_failed_checkpoint(checkpoint)]
+    return sorted(usable, key=lambda checkpoint: checkpoint.loss) + failures
+
+
 def is_log_slider(parameter) -> bool:
     """Only use logarithmic controls for strictly-positive logarithmic ranges."""
     return (parameter.scale == "log" and parameter.is_variable()
@@ -582,9 +603,15 @@ class ModelInspector(ttk.Frame):
         if self.requested_checkpoint_id:
             self._reload_requested_checkpoint()
             return
+        filters = {name: variable.get().strip() for name, variable in self.filters.items()}
+        scope = reload_scope(filters, self.best_per_run.get(), self.displayed)
         known_sources = {checkpoint.source for checkpoint in self.checkpoints}
         try:
-            loaded, failures = report.collect_all_with_failures(verbose=False)
+            if scope is None:
+                loaded, failures = report.collect_all_with_failures(verbose=False)
+            else:
+                loaded, failures = report.collect_directories_with_failures(
+                    scope, verbose=False)
             reloaded = sorted(loaded, key=lambda checkpoint: checkpoint.loss)
 
         except Exception as error:
@@ -593,15 +620,31 @@ class ModelInspector(ttk.Frame):
             # A file from a separate, running optimiser should not make the
             # already usable catalogue disappear if its reload fails.
             return
+        # Optimisers commonly replace checkpoint files atomically. A file
+        # disappearing between the catalogue view and scoped Reload is not a
+        # malformed checkpoint; simply drop its stale row rather than showing
+        # a distracting "No such file" error.
         failed_entries = [FailedCheckpoint(
             failure.source, failure.checkpoint_id, failure.error,
-            failure.filename_metadata) for failure in failures]
-        self.new_checkpoint_sources = (
-            {checkpoint.source for checkpoint in reloaded} - known_sources
-            if known_sources else set())
-        self.checkpoints = reloaded + failed_entries
-        self.failed_checkpoints = len(failed_entries)
-        self._clear_caches(saved=True)
+            failure.filename_metadata) for failure in failures
+            if Path(failure.source).exists()]
+        if scope is None:
+            self.new_checkpoint_sources = (
+                {checkpoint.source for checkpoint in reloaded} - known_sources
+                if known_sources else set())
+            self.checkpoints = reloaded + failed_entries
+            self._clear_caches(saved=True)
+        else:
+            self.new_checkpoint_sources = {checkpoint.source for checkpoint in reloaded} - known_sources
+            self.checkpoints = merge_reloaded_sources(
+                self.checkpoints, [*reloaded, *failed_entries], scope)
+            scope_directories = {Path(directory) for directory in scope}
+            for source in tuple(self._saved_result_cache):
+                if Path(source).parent in scope_directories:
+                    self._saved_result_cache.pop(source, None)
+            self._clear_caches()
+        self.failed_checkpoints = sum(
+            is_failed_checkpoint(checkpoint) for checkpoint in self.checkpoints)
         self.apply_filter()
 
     def _reload_requested_checkpoint(self):

@@ -93,6 +93,33 @@ class CheckpointFilenameMetadataTest(unittest.TestCase):
         self.assertEqual(failures[0].checkpoint_id, 'cp-BAD')
         self.assertEqual(failures[0].source, str(source))
 
+    def test_collect_directories_reads_all_checkpoints_in_requested_run(self):
+        payload = {
+            'parameters': {}, 'total_loss': .25,
+            'run_config': {
+                'model': {'version': '0.4'},
+                'chosen': {'sample': '1351', 'validation_replica': '4',
+                           'fit_mode': 'single'},
+                'objective': {},
+            },
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            selected = Path(directory, 'run-selected')
+            other = Path(directory, 'run-other')
+            selected.mkdir()
+            other.mkdir()
+            for identifier in ('ONE', 'TWO'):
+                Path(selected, f'loss-X_model-Y_1351_4_single_run-Z_cp-{identifier}').write_text(
+                    json.dumps(payload))
+            Path(other, 'loss-X_model-Y_1351_4_single_run-Z_cp-THREE').write_text(
+                json.dumps(payload))
+
+            checkpoints, failures = checkpoint_report.collect_directories_with_failures(
+                [selected], verbose=False)
+
+        self.assertEqual(failures, [])
+        self.assertEqual({checkpoint.id for checkpoint in checkpoints}, {'cp-ONE', 'cp-TWO'})
+
 
 class InspectorFilterTest(unittest.TestCase):
     class Checkpoint:
@@ -204,6 +231,35 @@ class InspectorFilterTest(unittest.TestCase):
             self.assertIs(inspector._saved_result(checkpoint), result)
 
         replay.assert_called_once_with(checkpoint)
+
+
+class ReloadScopeTest(unittest.TestCase):
+    def test_unfiltered_reload_scans_all_sources(self):
+        self.assertIsNone(model_inspector.reload_scope(
+            {'sample': '', 'model_id': ''}, False, [SimpleNamespace(source='one')]))
+
+    def test_best_per_run_scans_the_displayed_run_directories(self):
+        self.assertEqual(model_inspector.reload_scope(
+            {'sample': '', 'model_id': ''}, True,
+            [SimpleNamespace(source='/results/run-one/cp-ONE')]), ('/results/run-one',))
+
+    def test_filtered_reload_checks_only_displayed_sources(self):
+        displayed = [SimpleNamespace(source='/results/run-one/cp-ONE'),
+                     SimpleNamespace(source='/results/run-two/cp-TWO')]
+
+        self.assertEqual(model_inspector.reload_scope(
+            {'sample': '1351', 'model_id': ''}, False, displayed),
+            ('/results/run-one', '/results/run-two'))
+
+    def test_scoped_reload_replaces_only_checked_entries(self):
+        old_checked = SimpleNamespace(source='/results/run-one/cp-OLD', loss=2.)
+        unchecked = SimpleNamespace(source='/results/run-two/cp-KEEP', loss=1.)
+        refreshed = SimpleNamespace(source='/results/run-one/cp-NEW', loss=.5)
+
+        merged = model_inspector.merge_reloaded_sources(
+            [old_checked, unchecked], [refreshed], ('/results/run-one',))
+
+        self.assertEqual(merged, [refreshed, unchecked])
 
 
 class ParameterOrderingTest(unittest.TestCase):

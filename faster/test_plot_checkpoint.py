@@ -325,6 +325,23 @@ class ComparisonQuantityTest(unittest.TestCase):
         self.assertNotIn('reaction_rate_signature', names)
         self.assertNotIn('Hydro_limitation_factors', names)
 
+    def test_cumulative_gas_production_plots_are_available_to_the_inspector(self):
+        run_log = {
+            'CO2': ([0, 1], [2., 3.]),
+            'CH4': ([0, 1], [1., 2.]),
+            'Hydro_v': ([0, 1], [.2, .3]),
+            'Hydro_CH4 from M_Hydro': ([0, 1], [.1, .2]),
+        }
+        result = plot_checkpoint.CheckpointPlot(
+            Checkpoint('ONE'), (None, None, run_log))
+
+        names = plot_checkpoint.comparison_plot_names([result], split_fit=True)
+
+        self.assertIn('CH4_pathway_production', names)
+        self.assertIn('CH4_pathway_production_log', names)
+        self.assertIn('CO2_pathway_production', names)
+        self.assertIn('CO2_pathway_production_log', names)
+
 
 if __name__ == '__main__':
     unittest.main()

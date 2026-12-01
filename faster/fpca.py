@@ -51,9 +51,9 @@ def parse_args(argv=None):
     parser.add_argument('--loss-upper', type=float, default=1e99, metavar='LOSS')
     parser.add_argument('--components', type=int, default=3,
                         help='Number of functional principal components (default: 3).')
-    parser.add_argument('--component-factor', type=float, default=10.,
+    parser.add_argument('--component-factor', type=float, default=100.,
                         help=('Multiplier used for mean ± component mode plots '
-                              '(default: 10).'))
+                              '(default: 100).'))
     parser.add_argument('--time-end', type=float,
                         help=('End of the common evaluation grid in days. Defaults to the '
                               'shortest selected experimental time range.'))

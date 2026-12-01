@@ -1,7 +1,7 @@
 
 import numpy as np
-
 import CONSTANTS
+
 
 HENRYS_DICT = {'CO2' : {'H_cp_Standard': 3.4*1e-4,
                          'H_cp_temp':    2400                  },

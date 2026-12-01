@@ -612,10 +612,10 @@ class Replica():
         
     def initial_TOC(self): # reines C (schwerverfügbar, nur Hydrolyse)
         # micro-mol per g dw
-        return (10**6)*self.sample.TOC/CONSTANTS.MOLAR_MASS_C_g_mol
+        return (1-DOC_per_TOC)*(10**6)*self.sample.TOC/CONSTANTS.MOLAR_MASS_C_g_mol
 
     def initial_DOC(self): # reines C, verfügbar (Fermentations)
-        return self.initial_TOC()*DOC_per_TOC
+        return DOC_per_TOC*(10**6)*self.sample.TOC/CONSTANTS.MOLAR_MASS_C_g_mol
 
     def initial_H2O(self):
         # micro mol per g dw

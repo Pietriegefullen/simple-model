@@ -517,6 +517,40 @@ def _comparison_limitation_factors(results: list[CheckpointPlot], only=None):
     return figures
 
 
+def _comparison_cumulative_gas_production(results: list[CheckpointPlot], only=None):
+    """Expose cumulative pathway gas-production diagnostics to comparisons.
+
+    Pathway-area plots are intrinsically a decomposition of one model curve,
+    so when several checkpoints are selected the first result that supplies a
+    requested gas is shown rather than overlaying incompatible stacked areas.
+    """
+    figures = {}
+    specifications = (
+        ('CH4_pathway_production', 'ch4_pathway_production',
+         lambda checkpoint, model, run_log, log_scale:
+         report.ch4_pathway_production_figure(
+             checkpoint, run_log, log_scale=log_scale)),
+        ('CO2_pathway_production', 'co2_pathway_production',
+         lambda checkpoint, model, run_log, log_scale:
+         report.co2_pathway_production_figure(
+             checkpoint, model, run_log, log_scale=log_scale)),
+    )
+    for stem, flag, builder in specifications:
+        if not report.plot_enabled(flag):
+            continue
+        for log_scale in (False, True):
+            key = stem + ('_log' if log_scale else '')
+            if only is not None and key != only:
+                continue
+            for result in results:
+                pathway_model, _, run_log = result.model_run
+                rendered = builder(result.checkpoint, pathway_model, run_log, log_scale)
+                if rendered is not None:
+                    figures[key] = rendered[0]
+                    break
+    return figures
+
+
 def comparison_figures(results: list[CheckpointPlot], dataset):
     """Build the shared figures that can be compared curve-for-curve."""
     if not results:
@@ -529,6 +563,8 @@ def comparison_figures(results: list[CheckpointPlot], dataset):
                     for name, figure in _comparison_reaction_rate_signatures(results).items()})
     figures.update({name: (figure, None)
                     for name, figure in _comparison_limitation_factors(results).items()})
+    figures.update({name: (figure, None)
+                    for name, figure in _comparison_cumulative_gas_production(results).items()})
     samples = [report.fit_replicas(result.checkpoint, dataset)[0]
                for result in results]
     x_limits = plot.time_limits([
@@ -548,6 +584,8 @@ def comparison_plot_names(results: list[CheckpointPlot], *, split_fit=False) -> 
     names = (['fit_CO2', 'fit_CH4'] if split_fit else ['fit']) if report.plot_enabled('fit') else []
     quantities = set()
     has_reaction_rate_signature = False
+    has_ch4_pathway_production = False
+    has_co2_pathway_production = False
     factors = set()
     for result in results:
         pathway_model, _, run_log = result.model_run
@@ -574,9 +612,21 @@ def comparison_plot_names(results: list[CheckpointPlot], *, split_fit=False) -> 
             if (report.plot_enabled('limitation_factors', pathway) and
                     f'{pathway}_v' in run_log.keys()):
                 factors.add(f'{pathway}_limitation_factors')
+        keys = set(run_log.keys())
+        has_ch4_pathway_production |= (
+            'CH4' in keys and any(
+                f'{pathway}_CH4 from {report.PATHWAY_MICROBE_POOL[pathway]}' in keys
+                for pathway in report.PATHWAY_PLOT_ORDER))
+        has_co2_pathway_production |= (
+            'CO2' in keys and any(f'{pathway}_v' in keys
+                                   for pathway in report.PATHWAY_PLOT_ORDER))
     names.extend(sorted(quantities))
     if has_reaction_rate_signature:
         names.extend(('reaction_rate_signature', 'reaction_rate_signature_log'))
+    if has_ch4_pathway_production and report.plot_enabled('ch4_pathway_production'):
+        names.extend(('CH4_pathway_production', 'CH4_pathway_production_log'))
+    if has_co2_pathway_production and report.plot_enabled('co2_pathway_production'):
+        names.extend(('CO2_pathway_production', 'CO2_pathway_production_log'))
     names.extend(sorted(factors))
     return names
 
@@ -593,7 +643,8 @@ def comparison_figure(results: list[CheckpointPlot], dataset, name: str):
     if name.startswith('fit_') and report.plot_enabled('fit'):
         return comparison_fit_pool(results, dataset, name.removeprefix('fit_'))
     for builder in (_comparison_quantities, _comparison_reaction_rate_signatures,
-                    _comparison_limitation_factors):
+                    _comparison_limitation_factors,
+                    _comparison_cumulative_gas_production):
         figures = builder(results, only=name)
         if name in figures:
             return figures[name], None
