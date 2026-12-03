@@ -35,6 +35,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import CONSTANTS
+import candidate_selection as selection
+import checkpoint_report
 import data
 import hashing
 from checkpoint_io import checkpoint_id, load_checkpoint_document, resolve_checkpoint
@@ -142,11 +144,14 @@ def checkpoint_model_id(document):
     return hashing.build_model_id(document['run_config']['model'])
 
 
-def matching_checkpoints(results_directory, model_id):
+def matching_checkpoints(results_directory, model_id, *, filters=None):
     """Yield parseable checkpoints whose complete model ID contains *model_id*."""
     selector = model_id.casefold().removeprefix('model-')
     for path in Path(results_directory).rglob('*'):
         if not path.is_file() or path.name.startswith('.'):
+            continue
+        if filters is not None and not filters.matches_filename(
+                checkpoint_report.checkpoint_filename_metadata(path)):
             continue
         try:
             with path.open() as handle:
@@ -228,9 +233,12 @@ def expanded_solutions(document, replicas=None):
         yield sample, replica, values, 'joint_replica'
 
 
-def converted_documents(document, source_path, replicas):
+def converted_documents(document, source_path, replicas, *, filters=None):
     """Yield converted document copies and their sample/replica identities."""
     for sample, replica_number, values, source_kind in expanded_solutions(document, replicas):
+        if (filters is not None and source_kind == 'joint_replica'
+                and not filters.matches_replica(sample, replica_number)):
+            continue
         replica = replicas.get((sample, replica_number))
         if replica is None:
             raise ValueError(f'No experiment data for checkpoint replica {sample}/{replica_number}.')
@@ -351,47 +359,47 @@ def write_converted_checkpoint(document, source, source_document, output_directo
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('model_id', help='Full model ID or an unambiguous model-ID substring.')
-    parser.add_argument('--results', type=Path, default=Path(RESULTS_DIRECTORY),
+    parser.add_argument('model_id', nargs='?', help='Full model ID or an unambiguous model-ID substring.')
+    parser.add_argument('--results-directory', '--results', dest='results', type=Path, default=Path(RESULTS_DIRECTORY),
                         help='Checkpoint root to scan (default: results/).')
     parser.add_argument('--output-dir', type=Path,
                         help=f'Destination (default: converted_checkpoints/v{REFIT_MODEL_VERSION}/<model-id>/).')
-    selection = parser.add_mutually_exclusive_group()
-    selection.add_argument('--checkpoint', action='append',
-                           help='Convert this source path or unique ID. Repeat to select multiple sources.')
-    selection.add_argument('--all', action='store_true',
-                           help='Convert every matching checkpoint instead of the lowest-loss checkpoint per run.')
+    selection.add_arguments(parser)
+    parser.add_argument('--all', action='store_true',
+                        help='Convert every matching checkpoint instead of the lowest-loss checkpoint per run.')
     args = parser.parse_args(argv)
 
-    if args.checkpoint:
-        discovered = []
-        for identifier in args.checkpoint:
-            source = resolve_checkpoint(identifier, args.results)
+    filters = selection.Filters.from_args(args)
+    identifiers = filters.explicit_paths(args.results)
+    if identifiers:
+        sources = []
+        for source in identifiers:
             document = load_checkpoint_document(source)
             if document['run_config']['model']['version'] != '0.3' or 'unit_conversion' in document:
                 parser.error(f'{source} is not a native v0.3 checkpoint.')
-            source_model_id = checkpoint_model_id(document)
-            if args.model_id.casefold().removeprefix('model-') not in source_model_id.casefold():
-                parser.error(f'{source} belongs to {source_model_id}, which does not match {args.model_id!r}.')
-            discovered.append((source, document, source_model_id))
+            sources.append((source, document, checkpoint_model_id(document)))
     else:
-        discovered = list(matching_checkpoints(args.results, args.model_id))
-    matches = discovered if args.all or args.checkpoint else best_checkpoint_per_run(discovered)
-    if not matches:
-        parser.error(f'No checkpoints match model ID {args.model_id!r} under {args.results}.')
-    model_ids = {model_id for _, _, model_id in matches}
-    if len(model_ids) != 1:
-        parser.error('Model-ID selector is ambiguous: ' + ', '.join(sorted(model_ids)))
-    model_id = next(iter(model_ids))
-    output_directory = (args.output_dir or Path(CONVERTED_CHECKPOINTS_DIRECTORY)
-                        / f'v{REFIT_MODEL_VERSION}' / model_id)
-    output_directory.mkdir(parents=True, exist_ok=True)
-
+        sources = matching_checkpoints(args.results, args.model_id or '', filters=filters)
+    discovered = [
+        (source, document, model_id) for source, document, model_id in sources
+        if selection.matches(model_id, selection.alternatives(args.model_id), partial=True)
+        and filters.matches_checkpoint(checkpoint_report.checkpoint_from_document(
+            source, document, load_parameters=False))
+    ]
+    matches = discovered if args.all or identifiers else best_checkpoint_per_run(discovered)
+    if not selection.confirm(matches, args, kind='checkpoint',
+                             label=lambda match: match[0].name):
+        return
     replicas = replica_data_by_id(data.get_data_before_day())
-    values_by_parameter = defaultdict(list)
+    values_by_directory = defaultdict(lambda: defaultdict(list))
     written = 0
-    for source_path, document, _ in matches:
-        for converted, sample, replica_number in converted_documents(document, source_path.resolve(), replicas):
+    for source_path, document, model_id in matches:
+        output_directory = (args.output_dir or Path(CONVERTED_CHECKPOINTS_DIRECTORY)
+                            / f'v{REFIT_MODEL_VERSION}' / model_id)
+        output_directory.mkdir(parents=True, exist_ok=True)
+        values_by_parameter = values_by_directory[output_directory]
+        for converted, sample, replica_number in converted_documents(
+                document, source_path.resolve(), replicas, filters=filters):
             write_converted_checkpoint(
                 converted, source_path, document, output_directory, sample, replica_number)
             for name, value in converted['parameters'].items():
@@ -399,12 +407,11 @@ def main(argv=None):
                     values_by_parameter[name].append(value)
             written += 1
 
-    rows = envelope_rows(values_by_parameter)
-    write_envelope_report(rows, output_directory)
+    for directory, values in values_by_directory.items():
+        write_envelope_report(envelope_rows(values), directory)
+        print(f'Output: {directory}')
     print(f'Converted {written} replica-specific checkpoint(s) from {len(matches)} selected checkpoint(s), '
           f'selected from {len(discovered)} matching source checkpoint(s).')
-    print(f'Output: {output_directory}')
-    print(f'Envelope comparison: {output_directory / "parameter_envelopes.csv"}')
 
 
 if __name__ == '__main__':

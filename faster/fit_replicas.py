@@ -20,6 +20,7 @@ from concurrent.futures import ProcessPoolExecutor
 import numpy as np
 
 import checkpoint
+import candidate_selection as selection
 import data
 import hashing
 from model_factory import (build_model, current_version,
@@ -231,46 +232,19 @@ def replica_identifier(replica):
 
 
 def select_replicas(dataset, samples=None, replicas=None, sites=None, origins=None,
-                    depth=None, split=None, random_count=None, seed=None):
+                    depth=None, split=None, random_count=None, seed=None, *, allow_empty=False):
     """Select replicas using sample metadata and unambiguous replica IDs.
 
     A replica filter accepts either a replica number (``4``) or a full ID
     (``13514``).  ``split`` is a sample/replica pair and is convenient when
     reproducing a particular old ``fit_sample`` split.
     """
-    sample_patterns = None if not samples else [str(value) for value in samples]
-    replica_filter = None if not replicas else {str(value) for value in replicas}
-    site_filter = None if not sites else {str(value).casefold() for value in sites}
-    origin_filter = None if not origins else {str(value).casefold() for value in origins}
-    if depth is not None and depth[0] > depth[1]:
-        raise ValueError('--depth requires MIN <= MAX.')
-
-    selected = []
-    for sample in dataset.samples:
-        if (sample_patterns is not None
-                and not any(fnmatch.fnmatchcase(str(sample.sample_name), pattern)
-                            for pattern in sample_patterns)):
-            continue
-        if site_filter is not None and str(sample.site).casefold() not in site_filter:
-            continue
-        # Historical usage calls Samoylov/Kurugnakh an "origin", while the
-        # dataset stores those labels as ``site``.  Match both here; ``--site``
-        # remains available when a strict site filter is preferred.
-        if origin_filter is not None and not {
-                str(sample.origin).casefold(), str(sample.site).casefold()
-        } & origin_filter:
-            continue
-        if depth is not None and (sample.depth is None
-                                  or not depth[0] <= float(sample.depth) <= depth[1]):
-            continue
-        for replica in sample.replicas:
-            full_id = replica_identifier(replica)
-            if replica_filter is not None and (str(replica.replica_number) not in replica_filter
-                                               and full_id not in replica_filter):
-                continue
-            if split is not None and full_id != f'{split[0]}{split[1]}':
-                continue
-            selected.append(replica)
+    filters = selection.Filters(samples=samples, replicas=replicas, sites=sites,
+                                origins=origins, depth=depth, dataset=dataset)
+    selected = filters.select_replicas(dataset)
+    if split is not None:
+        selected = [replica for replica in selected
+                    if selection.replica_label(replica) == f'{split[0]}/{split[1]}']
 
     if random_count is not None:
         if random_count > len(selected):
@@ -280,7 +254,7 @@ def select_replicas(dataset, samples=None, replicas=None, sites=None, origins=No
         indices = sorted(generator.choice(len(selected), size=random_count, replace=False))
         selected = [selected[index] for index in indices]
 
-    if not selected:
+    if not selected and not allow_empty:
         raise ValueError('No replicas match the requested filters.')
     return selected
 
@@ -555,18 +529,6 @@ def print_setup_summary(replicas, pathways, omitted_pathways, shared_names,
     print('  Global parameters g are constant during every inner fit; each replica')
     print('  has its own model instance and independent local parameter vector.')
     print()
-
-
-def confirm_setup(input_function=input):
-    """Require an explicit acknowledgement before beginning nested DE."""
-    try:
-        answer = input_function('Start the optimisation with this setup? [y/N] ')
-    except EOFError as error:
-        raise RuntimeError('Optimisation was not confirmed.') from error
-    if answer.strip().casefold() not in {'y', 'yes'}:
-        print('Optimisation cancelled.')
-        return False
-    return True
 
 
 def confirm_continue_after_inner_interrupt(input_function=input):
@@ -1152,16 +1114,9 @@ def parse_args(argv=None):
                               'parameters selected by --shared remain free.'))
     parser.add_argument('--omit', choices=PATHWAYS, nargs='+', default=[],
                         help='Pathways to omit from the model.')
-    parser.add_argument('--samples', nargs='+',
-                        help='Restrict to sample IDs or globs, e.g. 13*; combines with --site.')
-    parser.add_argument('--replicas', nargs='+', help='Replica number or full sample+replica ID.')
+    selection.add_arguments(parser, checkpoints=False, fit_modes=('multi',))
     parser.add_argument('--split', nargs=2, metavar=('SAMPLE', 'REPLICA'),
-                        help='Select one particular sample/replica split.')
-    parser.add_argument('--site', '--location', dest='sites', nargs='+',
-                        help='Filter site, e.g. Samoylov or Kurugnakh.')
-    parser.add_argument('--origin', nargs='+', help='Filter origin, e.g. core or cliff.')
-    parser.add_argument('--depth', nargs=2, type=float, metavar=('MIN', 'MAX'),
-                        help='Keep samples with depth in this inclusive range.')
+                        help='Select one sample/replica pair.')
     parser.add_argument('--random', type=int, metavar='N',
                         help='Uniformly select N replicas after applying filters.')
     parser.add_argument('--seed', type=int, help='Random seed for --random and either optimiser.')
@@ -1235,9 +1190,9 @@ def parse_args(argv=None):
     parser.add_argument('--gas-limits', action='store_true',
                         help=('stop integrations when CO2 or CH4 exceeds a '
                               'replica-specific runaway limit; disabled by default'))
-    parser.add_argument('--yes', action='store_true',
-                        help='Start without the interactive confirmation prompt.')
     args = parser.parse_args(argv)
+    if {mode.casefold() for mode in selection.alternatives(args.fit_modes)} - {'multi'}:
+        parser.error('--fit-mode must be multi for a joint fit.')
     if args.random is not None and args.random <= 0:
         parser.error('--random must be positive.')
     if args.local_best is not None and args.local_best <= 0:
@@ -1281,8 +1236,11 @@ def run(args):
     version = current_version()
     dataset = data.get_data_before_day()
     replicas = select_replicas(
-        dataset, args.samples, args.replicas, args.sites, args.origin, args.depth,
-        args.split, args.random, args.seed)
+        dataset, args.samples, args.replicas, args.sites, args.origins, args.depth,
+        args.split, args.random, args.seed, allow_empty=True)
+    if args.dry_run or not replicas:
+        selection.confirm(replicas, args, kind='replica', label=selection.replica_label)
+        return
     pathways = [pathway for pathway in PATHWAYS if pathway not in args.omit]
     if not pathways:
         raise ValueError('At least one pathway must remain after --omit.')
@@ -1348,8 +1306,8 @@ def run(args):
         args.local_warm_start, shared_bounds_source, default_fixed_names)
     if args.dry:
         return replicas, shared_parameters, qualifying
-    #if not args.yes and not confirm_setup():
-    #    return None
+    if not selection.confirm(replicas, args, kind='replica', label=selection.replica_label):
+        return None
 
     outer_algorithm = {'workers': 1, 'seed': args.seed}
     local_algorithm = {'workers': args.local_workers, 'seed': args.seed}

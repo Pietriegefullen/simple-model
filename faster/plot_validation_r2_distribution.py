@@ -24,6 +24,7 @@ from pathlib import Path
 import matplotlib.pyplot as plt
 import numpy as np
 
+import candidate_selection as selection
 import checkpoint_report as plot_best
 import data
 import optimizer
@@ -35,16 +36,19 @@ from USER_VARIABLES import PROJECT_DIRECTORY, RESULTS_DIRECTORY
 METRICS = ('combined', 'CO2', 'CH4')
 
 
-def variant_checkpoints(results_directory, variants, fit_mode='split'):
+def variant_checkpoints(results_directory, variants, fit_mode='split', *, filters=None):
     """Select the lowest-calibration-loss checkpoint for every variant fold."""
     grouped = defaultdict(dict)
-    for checkpoint in plot_best.collect_best(results_directory):
-        if checkpoint.fit_mode != fit_mode:
+    modes = filters.fit_modes if filters is not None else (fit_mode,)
+    checkpoints = (plot_best.collect_best(results_directory) if filters is None else
+                   plot_best.choose_best(filters.select_checkpoints(results_directory)))
+    for checkpoint in checkpoints:
+        if checkpoint.fit_mode not in modes or checkpoint.fit_mode == 'multi':
             continue
         variant = model_variant_from_id(checkpoint.model_id)
         if variant not in variants:
             continue
-        key = (checkpoint.loss_id, checkpoint.replica)
+        key = (checkpoint.fit_mode, checkpoint.loss_id, checkpoint.replica)
         previous = grouped[key].get(variant)
         if previous is None or checkpoint.loss < previous.loss:
             grouped[key][variant] = checkpoint
@@ -55,7 +59,7 @@ def variant_checkpoints(results_directory, variants, fit_mode='split'):
             selected[variant].append(checkpoint)
     missing = [variant for variant, checkpoints in selected.items()
                if not checkpoints]
-    if missing:
+    if missing and filters is None:
         raise ValueError('No split-fit folds found for: ' + ', '.join(missing))
     return selected
 
@@ -193,8 +197,7 @@ def parse_args():
     parser.add_argument('--results-directory', default=RESULTS_DIRECTORY)
     parser.add_argument('--variants', nargs='+', default=('A', 'B'),
                         help='Named variants to compare (default: A B).')
-    parser.add_argument('--fit-mode', choices=('split', 'single'), default='split',
-                        help='Fit mode to summarise (default: split).')
+    selection.add_arguments(parser, fit_modes=('split', 'single'))
     parser.add_argument('--output', type=Path,
                         default=Path(PROJECT_DIRECTORY) / 'validation_r2_distribution.png')
     parser.add_argument('--scores-csv', type=Path,
@@ -211,10 +214,15 @@ def main(args=None):
     variants = tuple(args.variants)
     if len(set(variants)) != len(variants):
         raise ValueError('Each requested variant must be listed once.')
-    checkpoints_by_variant = variant_checkpoints(
-        args.results_directory, variants, args.fit_mode)
+    filters = selection.Filters.from_args(args, fit_modes=args.fit_modes or ('split',))
+    checkpoints_by_variant = variant_checkpoints(args.results_directory, variants, filters=filters)
+    candidates = [checkpoint for matching in checkpoints_by_variant.values() for checkpoint in matching]
+    if not selection.confirm(candidates, args, kind='checkpoint',
+                             label=selection.checkpoint_label):
+        return
     if args.workers < 1:
         raise ValueError('--workers must be at least 1.')
+    variants = tuple(variant for variant in variants if checkpoints_by_variant[variant])
     rows = score_rows(checkpoints_by_variant, variants, args.workers)
     summaries = summary_rows(rows, variants)
     for path in (args.output, args.scores_csv, args.summary_csv):

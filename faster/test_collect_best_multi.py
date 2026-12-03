@@ -1,6 +1,8 @@
 import os
 import tempfile
 import unittest
+from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 import checkpoint_report as plot_best
@@ -87,6 +89,26 @@ class MultiCheckpointCollectionTest(unittest.TestCase):
         self.assertIn('cp-TEST', contents)
         self.assertIn('/inner/13514', contents)
         self.assertIn('FULL FIT CONFIGURATION', contents)
+
+    def test_joint_plot_creates_figure_before_formatting_and_uses_output_root(self):
+        checkpoint = multi_checkpoint(1., 'cp-TEST', ['13514'])
+        replica = SimpleNamespace(sample=SimpleNamespace(sample_name='1351'),
+                                  replica_number='4')
+        figure = mock.Mock()
+        with tempfile.TemporaryDirectory() as output, \
+                mock.patch.object(plot_best, 'multi_replica_model_run',
+                                  return_value=(replica, mock.sentinel.model_run)), \
+                mock.patch.object(plot_best, 'plot_fit', return_value=(figure, {})), \
+                mock.patch.object(plot_best, 'plot_enabled', return_value=True), \
+                mock.patch.object(plot_best, 'sample_time_limits', return_value=(0, 1)), \
+                mock.patch.object(plot_best, '_save_diagnostic_plots', return_value=[]), \
+                mock.patch.object(plot_best.plt, 'close'):
+            manifest, fit_path = plot_best.plot_multi_checkpoint(
+                checkpoint, None, output_root=output)
+            self.assertTrue(Path(manifest).is_file())
+            self.assertTrue(Path(fit_path).is_relative_to(output))
+            self.assertEqual(Path(fit_path).suffix, '.png')
+            figure.savefig.assert_called_once_with(fit_path, dpi=300)
 
     def test_multi_plot_filename_starts_with_figure_and_replica(self):
         checkpoint = multi_checkpoint(1., 'cp-TEST', ['13514'])

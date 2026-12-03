@@ -28,6 +28,7 @@ import matplotlib.pyplot as plt
 from matplotlib.lines import Line2D
 import numpy as np
 
+import candidate_selection as selection
 import checkpoint_report as plot_best
 import compare_checkpoints
 import data
@@ -610,12 +611,13 @@ def comparison_target(output_directory, group):
 
 
 def save_comparisons(results_directory=RESULTS_DIRECTORY, output_directory=None,
-                     variants=DEFAULT_VARIANTS, **filters):
+                     variants=DEFAULT_VARIANTS, *, checkpoints=None, **filters):
     """Write variant fit and A/C H2-consumption figures; return their paths."""
     output_directory = (Path(PROJECT_DIRECTORY) / 'variant_comparisons'
                         if output_directory is None else Path(output_directory))
-    checkpoints = plot_best.filter_checkpoints(
-        plot_best.collect_best(results_directory), **filters)
+    if checkpoints is None:
+        checkpoints = plot_best.choose_best(
+            selection.Filters(**filters).select_checkpoints(results_directory))
     groups = comparison_groups(checkpoints, variants)
     dataset = data.get_data_before_carex()
     paths = []
@@ -730,39 +732,24 @@ def parse_args():
     parser.add_argument('--results-directory', default=RESULTS_DIRECTORY)
     parser.add_argument('--output-directory',
                         default=str(Path(PROJECT_DIRECTORY) / 'variant_comparisons'))
-    parser.add_argument('--sample', dest='samples', nargs='+', metavar='SAMPLE')
-    parser.add_argument('--fit-mode', dest='fit_modes', choices=('single', 'split'),
-                        nargs='+', metavar='FIT_MODE')
-    parser.add_argument('--replica', dest='replicas', nargs='+', metavar='REPLICA')
-    parser.add_argument('--loss-id', dest='loss_ids', nargs='+', metavar='LOSS_ID')
+    selection.add_arguments(parser)
     parser.add_argument('--variants', nargs='+', choices=DEFAULT_VARIANTS,
                         default=DEFAULT_VARIANTS)
-    parser.add_argument('--dry-run', action='store_true')
     return parser.parse_args()
 
 
 def main(args=None):
     args = parse_args() if args is None else args
-    filters = {
-        'samples': args.samples,
-        'fit_modes': args.fit_modes,
-        'replicas': args.replicas,
-        'loss_ids': args.loss_ids,
-        'model_ids': None,
-    }
-
-    if args.dry_run:
-        checkpoints = plot_best.filter_checkpoints(
-            plot_best.collect_best(args.results_directory), **filters)
-        for group, by_variant in sorted(comparison_groups(
-                checkpoints, args.variants).items()):
-            available = [specification.variant for specification
-                         in variant_run_specs(by_variant, args.variants)]
-            if len(available) >= 2:
-                print(group, 'models ' + ', '.join(available))
+    filters = selection.Filters.from_args(args, fit_modes=args.fit_modes or ('single', 'split'))
+    checkpoints = plot_best.choose_best(filters.select_checkpoints(args.results_directory))
+    groups = comparison_groups(checkpoints, args.variants)
+    candidates = list({spec.checkpoint.source: spec.checkpoint for by_variant in groups.values()
+                       for spec in variant_run_specs(by_variant, args.variants)}.values())
+    if not selection.confirm(candidates, args, kind='checkpoint',
+                             label=selection.checkpoint_label):
         return
     paths = save_comparisons(
-        args.results_directory, args.output_directory, args.variants, **filters)
+        args.results_directory, args.output_directory, args.variants, checkpoints=checkpoints)
     for path in paths:
         print(path)
     return paths

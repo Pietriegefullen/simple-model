@@ -19,6 +19,7 @@ from pathlib import Path
 import matplotlib.pyplot as plt
 import numpy as np
 
+import candidate_selection as selection
 import checkpoint_report
 import data
 import parameter_envelope
@@ -37,18 +38,11 @@ DEFAULT_ACTIVITY_FLOOR = 1e-20
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--results-directory', default=RESULTS_DIRECTORY)
-    parser.add_argument('--model-id', dest='model_ids', nargs='+', metavar='MODEL_ID')
-    parser.add_argument('--fit-mode', dest='fit_modes', nargs='+',
-                        choices=('single', 'split', 'multi'), metavar='FIT_MODE')
-    parser.add_argument('--sample', dest='samples', nargs='+', metavar='SAMPLE')
-    parser.add_argument('--replica', dest='replicas', nargs='+', metavar='REPLICA')
-    parser.add_argument('--site', dest='sites', nargs='+', metavar='SITE')
-    parser.add_argument('--origin', dest='origins', nargs='+', metavar='ORIGIN')
-    parser.add_argument('--exclude', dest='excluded_ids', nargs='+', metavar='CP_ID')
+    selection.add_arguments(parser)
+    parser.set_defaults(loss_upper=1e99)
     parser.add_argument('--best-restart', action='store_true',
                         help=('Keep the best checkpoint per run and the best checkpoint '
                               'from each CMA-ES restart, as in parameter_envelope.py.'))
-    parser.add_argument('--loss-upper', type=float, default=1e99, metavar='LOSS')
     parser.add_argument('--components', type=int, default=3,
                         help='Number of functional principal components (default: 3).')
     parser.add_argument('--component-factor', type=float, default=100.,
@@ -64,23 +58,12 @@ def parse_args(argv=None):
                               f'(default: {DEFAULT_ACTIVITY_FLOOR:g}).'))
     parser.add_argument('--output-directory', type=Path,
                         default=Path(PLOT_DIRECTORY) / 'fpca')
-    parser.add_argument('--yes', action='store_true',
-                        help='Skip the interactive checkpoint confirmation.')
     return parser.parse_args(argv)
 
 
 def select_checkpoints(args):
     """Select checkpoints using the same criteria as parameter envelopes."""
-    if not math.isfinite(args.loss_upper):
-        raise ValueError('--loss-upper must be finite.')
-    checkpoints = checkpoint_report.collect_all(args.results_directory, verbose=False)
-    metadata = (parameter_envelope.sample_metadata(data.get_data_before_day())
-                if args.sites or args.origins else {})
-    selected = parameter_envelope.select_checkpoints(
-        checkpoints, model_ids=args.model_ids, fit_modes=args.fit_modes,
-        samples=args.samples, replicas=args.replicas, sites=args.sites,
-        origins=args.origins, excluded_ids=args.excluded_ids,
-        loss_upper=args.loss_upper, metadata=metadata)
+    selected = selection.Filters.from_args(args).select_checkpoints(args.results_directory)
     if args.best_restart:
         selected = parameter_envelope.best_with_restarts(selected)
     return selected
@@ -372,25 +355,18 @@ def write_results(output_directory, args, checkpoints, time, scores, explained):
             'time_grid_days': time.tolist(),
             'checkpoint_ids': [checkpoint.id for checkpoint in checkpoints],
             'explained_variance_ratio': explained.tolist(),
-            'selection': {key: getattr(args, key) for key in (
-                'model_ids', 'fit_modes', 'samples', 'replicas', 'sites', 'origins',
-                'excluded_ids', 'best_restart', 'loss_upper', 'activity_floor',
-                'component_factor')},
+            'selection': {key: getattr(args, key, None) for key in (
+                *selection.REPLICA_FILTERS, *selection.CHECKPOINT_FILTERS,
+                'best_restart', 'activity_floor', 'component_factor')},
         }, handle, indent=2)
-
-
-def confirm(count, *, input_function=input):
-    try:
-        response = input_function('Evaluate one log(M*v) signature for each included checkpoint? [y/N] ')
-    except EOFError as error:
-        raise RuntimeError('FPCA evaluation was not confirmed.') from error
-    if response.strip().casefold() not in {'y', 'yes'}:
-        raise RuntimeError('FPCA evaluation was not confirmed.')
 
 
 def main(argv=None):
     args = parse_args(argv)
     checkpoints = select_checkpoints(args)
+    if args.dry_run or not checkpoints:
+        selection.confirm(checkpoints, args, kind='checkpoint', label=selection.checkpoint_label)
+        return
     if len(checkpoints) < 2:
         raise ValueError('FPCA requires at least two selected checkpoints.')
     if args.components < 1 or args.components > len(checkpoints):
@@ -399,9 +375,9 @@ def main(argv=None):
         raise ValueError('--activity-floor must be finite and positive.')
     if not math.isfinite(args.component_factor):
         raise ValueError('--component-factor must be finite.')
-    print(f'Included checkpoints: {len(checkpoints)}')
-    if not args.yes:
-        confirm(len(checkpoints))
+    if not selection.confirm(checkpoints, args, kind='checkpoint',
+                             label=selection.checkpoint_label):
+        return
     dataset = data.get_data_before_day()
     time = common_time_grid(checkpoints, dataset, args.time_end, args.time_points)
     print(f'Common time grid: 0 to {time[-1]:g} d ({len(time)} points).')

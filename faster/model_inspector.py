@@ -27,9 +27,11 @@ import matplotlib
 matplotlib.use("TkAgg")
 import matplotlib.pyplot as plt
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolbar2Tk
+from matplotlib.colors import to_hex, to_rgb
 import tkinter as tk
 from tkinter import messagebox, ttk
 
+import candidate_selection as selection
 import data
 import parameters
 import checkpoint_report as report
@@ -310,21 +312,15 @@ def filter_checkpoints(checkpoints, filters, best_per_run=False):
                 best_by_run[checkpoint.run_id] = checkpoint
         candidates = list(best_by_run.values())
 
-    alternatives = {
-        name: [part.strip().casefold() for part in requested.split('|')
-               if part.strip()]
-        for name, requested in filters.items()
-    }
-    matches = []
-    for checkpoint in candidates:
-        for name, requested in alternatives.items():
-            if not requested:
-                continue
-            value = str(checkpoint_filter_value(checkpoint, name)).casefold()
-            if not any(part in value for part in requested):
-                break
-        else:
-            matches.append(checkpoint)
+    alternatives = {name: selection.alternatives(requested)
+                    for name, requested in filters.items()}
+    active = [(name, requested, selection.matches_sample if name == 'sample' else selection.matches)
+              for name, requested in alternatives.items() if requested]
+    matches = [
+        checkpoint for checkpoint in candidates
+        if all(match(checkpoint_filter_value(checkpoint, name), requested, partial=True)
+               for name, requested, match in active)
+    ]
     # Keep broken files visible so a filter cannot hide the reason that a
     # checkpoint catalogue is incomplete.
     matches.extend(failures)
@@ -374,15 +370,37 @@ def merge_reloaded_sources(checkpoints, replacements, directories):
     return sorted(usable, key=lambda checkpoint: checkpoint.loss) + failures
 
 
-def is_log_slider(parameter) -> bool:
-    """Only use logarithmic controls for strictly-positive logarithmic ranges."""
-    return (parameter.scale == "log" and parameter.is_variable()
-            and parameter.lower() > 0 and parameter.upper() > 0)
+def parameter_bound_catalogues(model, default_parameters, normalized):
+    """Find numeric ranges from the replay model's named parameter catalogues."""
+    catalogues = {'default': default_parameters}
+    suffix = '_model_parameters'
+    for name in dir(type(model)):
+        if not name.endswith(suffix) or name == 'default_model_parameters':
+            continue
+        method = getattr(type(model), name)
+        if callable(method):
+            preset = name.removesuffix(suffix)
+            if preset == 'envelope_converted':
+                preset = 'converted'
+            catalogues[preset] = method(normalized)
+    return {
+        preset: {
+            p.name: (p.low, p.high, p.scale)
+            for p in catalogue
+            if p.options is None and p.low is not None and p.high is not None
+            and p.low < p.high
+        }
+        for preset, catalogue in catalogues.items()
+    }
 
 
 def slider_to_value(position: float, low: float, high: float, logarithmic: bool) -> float:
     """Map a 0..1000 Tk scale coordinate to a physical parameter value."""
-    fraction = min(1.0, max(0.0, float(position) / 1000.0))
+    fraction = float(position) / 1000.0
+    if fraction <= 0.0:
+        return low
+    if fraction >= 1.0:
+        return high
     if logarithmic:
         return math.exp(math.log(low) + fraction * (math.log(high) - math.log(low)))
     return low + fraction * (high - low)
@@ -390,23 +408,53 @@ def slider_to_value(position: float, low: float, high: float, logarithmic: bool)
 
 def value_to_slider(value: float, low: float, high: float, logarithmic: bool) -> float:
     """Map a physical parameter value to a 0..1000 Tk scale coordinate."""
-    if high <= low:
+    if high <= low or value <= low:
         return 0.0
+    if value >= high:
+        return 1000.0
     if logarithmic:
-        value = min(high, max(low, value))
         return 1000.0 * (math.log(value) - math.log(low)) / (math.log(high) - math.log(low))
-    return 1000.0 * (min(high, max(low, value)) - low) / (high - low)
+    return 1000.0 * (value - low) / (high - low)
 
 
 @dataclass
 class ParameterControl:
     parameter: parameters.Parameter
-    frame: ttk.Frame
     slider: ttk.Scale
+    position: tk.DoubleVar
     value: tk.StringVar
     low: tk.StringVar
     high: tk.StringVar
-    scale_label: ttk.Label
+    scale: str
+    comparison: tk.Canvas | None = None
+
+
+COMPARISON_ROW_HEIGHT = 18
+
+
+def draw_comparison_sliders(canvas, readings, bounds, logarithmic, foreground):
+    """Draw read-only checkpoint values on parallel tracks with shared bounds."""
+    canvas.delete("all")
+    width = canvas.winfo_width()
+    start = 132
+    end = width - 88
+    for row, (identifier, colour, value) in enumerate(readings):
+        y = COMPARISON_ROW_HEIGHT * row + COMPARISON_ROW_HEIGHT / 2
+        canvas.create_text(4, y, anchor="w", text=identifier, fill=foreground)
+        text = "—"
+        if value is not None and math.isfinite(value) and not isinstance(value, parameters.BOOLEAN_TYPES):
+            text = f"{value:.7g}"
+            if bounds is not None and start < end:
+                low, high = bounds
+                fraction = value_to_slider(value, low, high, logarithmic) / 1000
+                x = start + fraction * (end - start)
+                canvas.create_line(start, y, end, y, fill="#999999")
+                canvas.create_oval(x - 4, y - 4, x + 4, y + 4, fill=colour, outline="")
+                if value < low:
+                    text = f"← {text}"
+                elif value > high:
+                    text = f"{text} →"
+        canvas.create_text(width - 4, y, anchor="e", text=text, fill=foreground)
 
 
 class FigurePane:
@@ -433,10 +481,13 @@ class FigurePane:
 class ModelInspector(ttk.Frame):
     """Checkpoint catalogue, parameter editor, and reusable report viewer."""
 
-    def __init__(self, root, checkpoint_id=None):
+    def __init__(self, root, checkpoint_id=None, *, candidate_paths=None,
+                 results_directory=report.RESULTS_DIRECTORY):
         super().__init__(root, padding=8)
         self.root = root
         self.requested_checkpoint_id = checkpoint_id
+        self.candidate_paths = candidate_paths
+        self.results_directory = results_directory
         self.dataset = None
         self.checkpoints = []
         self.filtered = []
@@ -447,6 +498,11 @@ class ModelInspector(ttk.Frame):
         self.active_checkpoint = None
         self.working_parameters = None
         self.controls: dict[str, ParameterControl] = {}
+        self.parameter_comparisons = []
+        self._coloured_catalogue_rows = []
+        self.bound_catalogues = {}
+        self.preferred_bounds = "hypothesis"
+        self.bounds_preset = tk.StringVar(value=self.preferred_bounds)
         self.plot_names: list[str] = ["fit_CO2", "fit_CH4"]
         self.current_plot = tk.StringVar(value="fit_CO2")
         self.show_legend = tk.BooleanVar(value=True)
@@ -556,7 +612,15 @@ class ModelInspector(ttk.Frame):
         toolbar.grid(row=0, column=0, sticky="ew", pady=(0, 5))
         ttk.Button(toolbar, text="Restore checkpoint", command=self.restore_checkpoint).pack(side="left")
         ttk.Button(toolbar, text="Refresh plot", command=self.refresh_main_plot).pack(side="left", padx=4)
-        ttk.Label(toolbar, text="(bounds are editable)").pack(side="left")
+        ttk.Label(toolbar, text="Bounds").pack(side="left", padx=(5, 2))
+        self.bounds_picker = ttk.Combobox(
+            toolbar, textvariable=self.bounds_preset, state="disabled", width=14)
+        self.bounds_picker.pack(side="left")
+        self.bounds_picker.bind("<<ComboboxSelected>>", self._bounds_selected)
+        style = ttk.Style(self)
+        self.parameter_foreground = style.lookup("TLabel", "foreground") or "black"
+        self.parameter_background = (style.lookup("TFrame", "background")
+                                     or self.root.cget("background"))
 
         canvas = tk.Canvas(panel, width=510, highlightthickness=0)
         canvas.grid(row=1, column=0, sticky="nsew")
@@ -607,8 +671,13 @@ class ModelInspector(ttk.Frame):
         scope = reload_scope(filters, self.best_per_run.get(), self.displayed)
         known_sources = {checkpoint.source for checkpoint in self.checkpoints}
         try:
-            if scope is None:
-                loaded, failures = report.collect_all_with_failures(verbose=False)
+            if self.candidate_paths is not None:
+                loaded = [load_checkpoint(path) for path in self.candidate_paths]
+                failures = []
+                scope = None
+            elif scope is None:
+                loaded, failures = report.collect_all_with_failures(
+                    self.results_directory, verbose=False)
             else:
                 loaded, failures = report.collect_directories_with_failures(
                     scope, verbose=False)
@@ -704,6 +773,7 @@ class ModelInspector(ttk.Frame):
             self.sort_descending.get())
         self.displayed = ordered[:MAXIMUM_CATALOGUE_ROWS]
         self.catalogue.delete(0, "end")
+        self._coloured_catalogue_rows.clear()
         for checkpoint in self.displayed:
             self.catalogue.insert("end", checkpoint_label(
                 checkpoint, hidden=hidden, details=details))
@@ -717,6 +787,7 @@ class ModelInspector(ttk.Frame):
         if len(self.displayed) < len(self.filtered):
             text += f" (showing first {len(self.displayed)}; refine the filters)"
         self.catalogue_status.configure(text=text)
+        self._update_parameter_comparisons()
 
     def selected_catalogue_entries(self):
         return [self.displayed[index] for index in self.catalogue.curselection()]
@@ -746,16 +817,30 @@ class ModelInspector(ttk.Frame):
 
     def _checkpoint_selected(self, _event=None):
         selected = self.selected_checkpoints()
-        if not selected:
-            return
-        # The first selected item supplies editable values; all selected items are
-        # retained as comparison curves when opening or refreshing a plot.
-        checkpoint = selected[0]
-        if is_failed_checkpoint(checkpoint):
-            return
-        if checkpoint is not self.active_checkpoint:
-            self.active_checkpoint = checkpoint
-            self.load_parameters(checkpoint)
+        if selected and selected[0] is not self.active_checkpoint:
+            self.active_checkpoint = selected[0]
+            self.load_parameters(self.active_checkpoint)
+        self._update_parameter_comparisons()
+
+    def _update_parameter_comparisons(self):
+        """Use the same selection order for catalogue colours, sliders and plots."""
+        for index in self._coloured_catalogue_rows:
+            self.catalogue.itemconfigure(index, selectbackground="", selectforeground="")
+        self._coloured_catalogue_rows.clear()
+        comparisons = []
+        for index in self.catalogue.curselection():
+            checkpoint = self.displayed[index]
+            if is_failed_checkpoint(checkpoint):
+                continue
+            colour = to_hex(plot_checkpoint.comparison_colour(len(comparisons)))
+            r, g, b = to_rgb(colour)
+            foreground = "black" if .2126 * r + .7152 * g + .0722 * b > .55 else "white"
+            self.catalogue.itemconfigure(index, selectbackground=colour, selectforeground=foreground)
+            self._coloured_catalogue_rows.append(index)
+            comparisons.append((checkpoint.id, colour, checkpoint.parameters.get_values()))
+        self.parameter_comparisons = comparisons if len(comparisons) > 1 else []
+        for control in self.controls.values():
+            self._show_parameter_comparisons(control)
 
     def compare_selected(self):
         """Draw every selected checkpoint as a labelled curve on shared axes."""
@@ -767,17 +852,14 @@ class ModelInspector(ttk.Frame):
         self.refresh_main_plot()
 
     def load_parameters(self, checkpoint):
-        # Persisted checkpoint values intentionally omit their fitting ranges.
-        # Reapply the model defaults so every numerical model parameter remains
-        # editable, while preserving its physical/logarithmic scale.
         version, pathways, normalized = replay_model_settings(checkpoint)
-        self.working_parameters = parameters.ModelParameters(build_model(
-            version, pathways, normalized).parameters())
+        model = build_model(version, pathways, normalized)
+        self.working_parameters = parameters.ModelParameters(model.parameters())
         for saved in checkpoint.parameters:
             if saved.name in self.working_parameters:
-                self.working_parameters[saved.name].set(saved.value)
+                self.working_parameters[saved.name].value = saved.value
                 continue
-            if isinstance(saved.value, bool):
+            if isinstance(saved.value, parameters.BOOLEAN_TYPES):
                 continue
             value = float(saved.value)
             if saved.scale == "log" and value > 0:
@@ -785,7 +867,15 @@ class ModelInspector(ttk.Frame):
             else:
                 width = max(abs(value), 1.0)
                 bounds = (value - width, value + width)
-            self.working_parameters[saved.name].variable(value, bounds)
+            parameter = self.working_parameters[saved.name]
+            parameter.scale = saved.scale
+            parameter.variable(value, bounds)
+        self.bound_catalogues = parameter_bound_catalogues(
+            model, self.working_parameters, normalized)
+        choices = sorted(self.bound_catalogues, key=lambda name: (name != "hypothesis", name))
+        self.bounds_picker.configure(values=choices, state="readonly")
+        preset = self.preferred_bounds
+        self.bounds_preset.set(preset if preset in self.bound_catalogues else choices[0])
         self.include_manual.set(False)
         self._clear_caches()
         self._build_parameter_controls()
@@ -794,83 +884,124 @@ class ModelInspector(ttk.Frame):
         if self.active_checkpoint is not None:
             self.load_parameters(self.active_checkpoint)
 
+    def _bounds_selected(self, _event=None):
+        self.preferred_bounds = self.bounds_preset.get()
+        self._build_parameter_controls()
+
     def _build_parameter_controls(self):
         for child in self.parameter_body.winfo_children():
             child.destroy()
         self.controls.clear()
         if self.working_parameters is None:
             return
+        catalogue = self.bound_catalogues[self.bounds_preset.get()]
+        ranged_names = set().union(*self.bound_catalogues.values())
         for row, parameter in enumerate(sorted(self.working_parameters, key=parameter_sort_key)):
-            if not parameter.is_variable() or parameter.options is not None:
+            if (parameter.name not in ranged_names or parameter.options is not None
+                    or parameter.is_unset()
+                    or isinstance(parameter.value, parameters.BOOLEAN_TYPES)):
                 continue
-            self._add_parameter_control(row, parameter)
+            self._add_parameter_control(row, parameter, catalogue.get(parameter.name))
 
-    def _add_parameter_control(self, row, parameter):
+    def _add_parameter_control(self, row, parameter, bounds):
         frame = ttk.Frame(self.parameter_body, padding=(0, 3))
         frame.grid(row=row, column=0, sticky="ew")
         frame.columnconfigure(2, weight=1)
         ttk.Label(frame, text=parameter.name, width=20).grid(row=0, column=0, sticky="w")
-        value = tk.StringVar(value=f"{parameter.value:.6g}")
-        low = tk.StringVar(value=f"{parameter.lower():.6g}")
-        high = tk.StringVar(value=f"{parameter.upper():.6g}")
-        logarithmic = is_log_slider(parameter)
-        slider = ttk.Scale(frame, from_=0, to=1000, orient="horizontal")
+        lower, upper, scale = bounds if bounds is not None else ("", "", parameter.scale)
+        value = tk.StringVar(value=str(parameter.value))
+        low = tk.StringVar(value=str(lower))
+        high = tk.StringVar(value=str(upper))
+        position = tk.DoubleVar()
+        slider = ttk.Scale(frame, from_=0, to=1000, orient="horizontal", variable=position)
         ttk.Entry(frame, textvariable=value, width=11).grid(row=1, column=0, sticky="w")
         slider.grid(row=0, column=1, columnspan=5, sticky="ew", padx=(4, 4))
         ttk.Label(frame, text="min").grid(row=1, column=1, sticky="e")
         ttk.Entry(frame, textvariable=low, width=9).grid(row=1, column=2, padx=(2, 5))
         ttk.Label(frame, text="max").grid(row=1, column=3, sticky="e")
         ttk.Entry(frame, textvariable=high, width=9).grid(row=1, column=4, padx=(2, 5))
-        scale_label = ttk.Label(frame, text="log" if logarithmic else "linear", width=6)
+        scale_label = ttk.Label(frame, text=scale, width=6)
         scale_label.grid(row=1, column=5)
-        control = ParameterControl(parameter, frame, slider, value, low, high, scale_label)
-        self.controls[parameter.name] = control
+        comparison = tk.Canvas(frame, width=1, height=1, highlightthickness=0, borderwidth=0,
+                               background=self.parameter_background)
+        comparison.grid(row=2, column=0, columnspan=6, sticky="ew")
+        control = ParameterControl(parameter, slider, position, value, low, high, scale, comparison)
+        name = parameter.name
+        self.controls[name] = control
+        comparison.bind("<Configure>", lambda _: self._draw_parameter_comparisons(self.controls[name]))
+        self._show_parameter_comparisons(control)
         self._set_slider_from_parameter(control)
-        slider.configure(command=lambda position, name=parameter.name: self._slider_changed(name, position))
-        for variable in (value, low, high):
-            variable.trace_add("write", lambda *_args, name=parameter.name: self._entry_changed(name))
+        slider.configure(command=lambda position: self._slider_changed(name, position))
+        value.trace_add("write", lambda *_args: self._entry_changed(self.controls[name]))
+        for variable in (low, high):
+            variable.trace_add(
+                "write", lambda *_args: self._parameter_bounds_changed(self.controls[name]))
 
     def _bounds(self, control):
         low, high = float(control.low.get()), float(control.high.get())
-        if high <= low:
-            raise ValueError("upper bound must be greater than lower bound")
-        if control.parameter.scale == "log" and (low <= 0 or high <= 0):
+        if not (math.isfinite(low) and math.isfinite(high) and low < high):
+            raise ValueError("bounds must be finite and increasing")
+        if control.scale == "log" and low <= 0:
             raise ValueError("logarithmic parameters need positive bounds")
         return low, high
+
+    def _show_parameter_comparisons(self, control):
+        canvas = control.comparison
+        if self.parameter_comparisons:
+            canvas.configure(height=COMPARISON_ROW_HEIGHT * len(self.parameter_comparisons))
+            canvas.grid()
+            self._draw_parameter_comparisons(control)
+        else:
+            canvas.grid_remove()
+            canvas.delete("all")
+
+    def _draw_parameter_comparisons(self, control):
+        if control.comparison is None or not self.parameter_comparisons:
+            return
+        try:
+            bounds = self._bounds(control)
+        except ValueError:
+            bounds = None
+        readings = ((identifier, colour, values.get(control.parameter.name))
+                    for identifier, colour, values in self.parameter_comparisons)
+        draw_comparison_sliders(control.comparison, readings, bounds, control.scale == "log",
+                                self.parameter_foreground)
+
+    def _parameter_bounds_changed(self, control):
+        self._set_slider_from_parameter(control)
+        self._draw_parameter_comparisons(control)
 
     def _set_slider_from_parameter(self, control):
         try:
             low, high = self._bounds(control)
-            control.slider.set(value_to_slider(float(control.parameter.value), low, high,
-                                               control.parameter.scale == "log"))
-        except (ValueError, tk.TclError):
-            pass
+        except ValueError:
+            control.slider.state(["disabled"])
+            return
+        control.slider.state(["!disabled"])
+        # A change in the slider's range can pin its thumb to an endpoint.
+        # Set the display variable to avoid invoking the user-edit callback.
+        control.position.set(value_to_slider(control.parameter.value, low, high,
+                                             control.scale == "log"))
 
     def _slider_changed(self, name, position):
         control = self.controls[name]
         try:
             low, high = self._bounds(control)
-            value = slider_to_value(position, low, high, control.parameter.scale == "log")
-            control.parameter.set(value)
-            control.value.set(f"{value:.6g}")
-            self.include_manual.set(True)
-            self._clear_caches()
         except ValueError:
             return
+        value = slider_to_value(position, low, high, control.scale == "log")
+        control.value.set(str(value))
 
-    def _entry_changed(self, name):
-        control = self.controls[name]
+    def _entry_changed(self, control):
         try:
-            low, high = self._bounds(control)
-            control.parameter.low, control.parameter.high = low, high
             value = float(control.value.get())
-            control.parameter.set(value)
-            control.slider.set(value_to_slider(value, low, high, control.parameter.scale == "log"))
+        except ValueError:
+            return
+        if math.isfinite(value) and value != control.parameter.value:
+            control.parameter.value = value
+            self._set_slider_from_parameter(control)
             self.include_manual.set(True)
             self._clear_caches()
-        except (ValueError, tk.TclError):
-            # Incomplete numbers are normal while typing; preserve the last valid value.
-            return
 
     def _manual_result(self):
         """Replay edited values while keeping the checkpoint's data selection/config."""
@@ -1094,9 +1225,27 @@ def main(argv=None):
     parser.add_argument(
         'checkpoint_id', nargs='?',
         help='checkpoint path or unique full/partial CP ID to inspect without loading the full catalogue')
+    parser.add_argument('--results-directory', default=report.RESULTS_DIRECTORY)
+    selection.add_arguments(parser)
     arguments = parser.parse_args(argv)
+    filters = selection.Filters.from_args(arguments)
+    candidate_paths = None
+    scoped = arguments.checkpoint_id or arguments.dry_run or any(
+        getattr(arguments, field) is not None
+        for field in (*selection.REPLICA_FILTERS, *selection.CHECKPOINT_FILTERS))
+    if scoped:
+        identifiers = (arguments.checkpoint_id,) if arguments.checkpoint_id else ()
+        candidates = filters.select_checkpoints(arguments.results_directory, identifiers)
+        if not selection.confirm(candidates, arguments, kind='checkpoint',
+                                 label=selection.checkpoint_label):
+            return
+        candidate_paths = [checkpoint.source for checkpoint in candidates]
     root = tk.Tk()
-    ModelInspector(root, checkpoint_id=arguments.checkpoint_id)
+    if candidate_paths is not None and len(candidate_paths) == 1:
+        ModelInspector(root, checkpoint_id=candidate_paths[0])
+    else:
+        ModelInspector(root, candidate_paths=candidate_paths,
+                       results_directory=arguments.results_directory)
     root.mainloop()
 
 

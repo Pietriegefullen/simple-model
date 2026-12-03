@@ -14,6 +14,7 @@ from pathlib import Path
 import shutil
 import tempfile
 
+import candidate_selection as selection
 import hashing
 from USER_VARIABLES import RESULTS_DIRECTORY
 
@@ -70,18 +71,29 @@ def _checkpoint_files(source_root):
             yield path
 
 
-def plan_migration(source_root, archive_root):
+def plan_migration(source_root, archive_root, *, filters=None):
     """Read and validate every checkpoint before any filesystem mutation."""
     migrations = []
     skipped = 0
     errors = []
     destinations = {}
 
-    for source in _checkpoint_files(source_root):
+    explicit = []
+    if filters is not None:
+        import checkpoint_report
+        explicit = filters.explicit_paths(source_root)
+    for source in explicit or _checkpoint_files(source_root):
+        source = source.absolute()
+        if not source.resolve().is_relative_to(source_root.resolve()):
+            errors.append(f'{source}: source must be inside {source_root}')
+            continue
+        if filters is not None and not filters.matches_filename(
+                checkpoint_report.checkpoint_filename_metadata(source)):
+            continue
         try:
             with source.open() as handle:
                 loaded = json.load(handle)
-        except (OSError, json.JSONDecodeError) as error:
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             # Results folders can also contain logs and non-checkpoint files.
             skipped += 1
             continue
@@ -91,6 +103,9 @@ def plan_migration(source_root, archive_root):
             continue
 
         try:
+            if filters is not None and not filters.matches_checkpoint(
+                    checkpoint_report.checkpoint_from_document(source, loaded)):
+                continue
             checkpoint = canonical_checkpoint(loaded)
             destination = checkpoint_destination(source_root, checkpoint)
         except (KeyError, TypeError, ValueError) as error:
@@ -171,7 +186,7 @@ def execute_migration(migrations, source_root=None):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--source', type=Path, default=Path(RESULTS_DIRECTORY),
+    parser.add_argument('--results-directory', '--source', dest='source', type=Path, default=Path(RESULTS_DIRECTORY),
                         help='results directory to reindex (default: %(default)s)')
     parser.add_argument('--archive-dir', type=Path,
                         help='where to retain originals (default: timestamped sibling)')
@@ -179,6 +194,7 @@ def main(argv=None):
                         help='perform the migration; without this flag, only report the plan')
     parser.add_argument('--verbose', action='store_true',
                         help='print every source-to-destination mapping')
+    selection.add_arguments(parser)
     args = parser.parse_args(argv)
 
     source_root = args.source.resolve()
@@ -190,7 +206,10 @@ def main(argv=None):
     if archive_root == source_root or source_root in archive_root.parents:
         parser.error('archive directory must be outside the checkpoint source')
 
-    migrations, skipped, errors = plan_migration(source_root, archive_root)
+    criteria = (*selection.REPLICA_FILTERS, *selection.CHECKPOINT_FILTERS)
+    filters = (selection.Filters.from_args(args)
+               if any(getattr(args, field) is not None for field in criteria) else None)
+    migrations, skipped, errors = plan_migration(source_root, archive_root, filters=filters)
     print(f'Found {len(migrations)} checkpoint(s); skipped {skipped} non-checkpoint file(s).')
     if errors:
         print(f'Validation failed for {len(errors)} file(s); no files were moved:')
@@ -200,10 +219,13 @@ def main(argv=None):
     if args.verbose:
         for migration in migrations:
             print(f'{migration.source} -> {migration.destination}')
-    if not args.execute:
+    if not args.execute and not args.dry_run:
         print(f'Dry run only. Re-run with --execute; originals will be retained in {archive_root}.')
         return 0
 
+    if not selection.confirm(migrations, args, kind='checkpoint',
+                             label=lambda migration: migration.source.name):
+        return 0
     removed_directories = execute_migration(migrations, source_root)
     print(f'Canonicalised and reindexed {len(migrations)} checkpoint(s); removed '
           f'{removed_directories} empty folder(s). Originals are in {archive_root}.')

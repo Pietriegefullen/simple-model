@@ -121,7 +121,7 @@ all_sample_numbers = {
 
 
 DOC_per_TOC = 0.02 #Until the end of the incubations, 0.27–1.16% (average 0.55 0.23%)
-                        #of initial carbon was mineralized under anaerobic conditions.knoblauch2013predicting
+                    #of initial carbon was mineralized under anaerobic conditions.knoblauch2013predicting
 
 knoblauch_data = None
 
@@ -875,22 +875,27 @@ if __name__ == '__main__':
     import numpy as np
 
     doc = []
+    L = []
     for sample in d.samples:
         print(sample)
         #sample.plot()
         #plt.show()
-        continue
+        #continue
 
         for replica in sample.replicas:
             print(replica)
-            continue
+            #continue
             L_per_gdw = (replica.water_content*1e-3)/replica.dry_weight # L/gdw
+            L.append(L_per_gdw)
             doc_per_gdw = replica.initial_DOC()
             doc.append(doc_per_gdw/L_per_gdw)
 
-    1/0
+    #1/0
+    plt.boxplot(L)
+    plt.title('L/gdw')
+    plt.figure()
     plt.boxplot(doc)
-    print(np.min(doc), np.mean(doc), np.max(doc))
+    #print(np.min(doc), np.mean(doc), np.max(doc))
     plt.show()
 
     print('L')

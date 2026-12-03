@@ -160,14 +160,13 @@ def main(argv=None):
         sys.path.insert(0, script_directory)
     import fit_replicas
 
+    configured_fit = fit_replicas.parse_args(fit_args)
     output_prefix = args.output
-    output_prefix.parent.mkdir(parents=True, exist_ok=True)
     stats_path = output_prefix.with_suffix('.pstats')
     text_path = output_prefix.with_suffix('.txt')
     integration_directory = output_prefix.with_name(output_prefix.name + '-integration')
     previous_integration_directory = None
     if args.profile_integration:
-        integration_directory.mkdir(parents=True, exist_ok=True)
         previous_integration_directory = os.environ.get(
             'SOIL_INTEGRATION_PROFILE_DIRECTORY')
         os.environ['SOIL_INTEGRATION_PROFILE_DIRECTORY'] = str(integration_directory)
@@ -179,21 +178,25 @@ def main(argv=None):
         print('Keeping local worker processes: their CPU work is not included in cProfile.')
 
     profiler = cProfile.Profile()
+    save_profile = True
     try:
         profiler.enable()
-        fit_replicas.run(fit_replicas.parse_args(fit_args))
+        save_profile = fit_replicas.run(configured_fit) is not None
     finally:
         profiler.disable()
-        profiler.dump_stats(str(stats_path))
-        write_report(stats_path, text_path, args.top)
-        print(f'Profile report: {text_path}')
-        print(f'Raw profile data: {stats_path}')
         if args.profile_integration:
             if previous_integration_directory is None:
                 os.environ.pop('SOIL_INTEGRATION_PROFILE_DIRECTORY', None)
             else:
                 os.environ['SOIL_INTEGRATION_PROFILE_DIRECTORY'] = previous_integration_directory
-            write_merged_integration_report(integration_directory, output_prefix, args.top)
+        if save_profile:
+            output_prefix.parent.mkdir(parents=True, exist_ok=True)
+            profiler.dump_stats(str(stats_path))
+            write_report(stats_path, text_path, args.top)
+            print(f'Profile report: {text_path}')
+            print(f'Raw profile data: {stats_path}')
+            if args.profile_integration:
+                write_merged_integration_report(integration_directory, output_prefix, args.top)
 
 
 if __name__ == '__main__':

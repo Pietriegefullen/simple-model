@@ -26,7 +26,7 @@ from CONSTANTS import GIBBS_MINIMUM, MOLAR_MASS_BIOMASS
 from fit_sample import run
 import fit_replicas as joint_fit
 from plot import pathway_color
-from model_variants import model_variant_from_id
+from model_variants import model_variant_label
 from USER_VARIABLES import PROJECT_DIRECTORY, RESULTS_DIRECTORY
 
 GIBBS_ENERGY_SCALE = 1e-3  # Internal reaction energies are J/mol; plots use kJ/mol.
@@ -114,22 +114,23 @@ def checkpoint_filename_metadata(file_path):
     or manually renamed files simply return no value for the missing fields
     and fall back to the stored configuration.
     """
-    parts = os.path.basename(file_path).split('_')
+    parts = Path(file_path).stem.split('_')
     metadata = {}
     for part in parts:
-        if part.startswith('model-'):
+        if part == parts[0] and part.startswith('loss-'):
+            metadata['loss_id'] = part
+        elif part.startswith('model-'):
             metadata['model_id'] = part
         elif part.startswith('run-'):
             metadata['run_id'] = part
         elif part.startswith('cp-'):
             metadata['checkpoint_id'] = part
     for position, part in enumerate(parts):
-        if part in {'single', 'split', 'multi'} and position >= 2:
-            metadata.update({
-                'sample': parts[position - 2],
-                'replica': parts[position - 1],
-                'fit_mode': part,
-            })
+        if part in {'single', 'split', 'multi'}:
+            metadata['fit_mode'] = part
+            if position >= 2 and 'liter' not in parts:
+                metadata['sample'] = parts[position - 2]
+                metadata['replica'] = parts[position - 1]
             break
     return metadata
 
@@ -153,6 +154,8 @@ class Checkpoint:
 
     @cached_property
     def loss_id(self):
+        if self.filename_metadata and self.filename_metadata.get('loss_id'):
+            return self.filename_metadata['loss_id']
         return hashing.build_loss_id(self.run_config['objective'])
 
     @cached_property
@@ -220,19 +223,52 @@ class CheckpointLoadFailure:
     filename_metadata: dict
 
 
-def collect_all_with_failures(results_directory=RESULTS_DIRECTORY, verbose=True):
+def read_checkpoint(path, *, legacy_restart=False, identifier=None):
+    """Read one annotated checkpoint into the shared catalogue representation."""
+    from checkpoint_io import load_checkpoint_document
+
+    return checkpoint_from_document(path, load_checkpoint_document(path),
+                                    legacy_restart=legacy_restart, identifier=identifier)
+
+
+def checkpoint_from_document(path, contents, *, legacy_restart=False, identifier=None,
+                             load_parameters=True):
+    from checkpoint_io import checkpoint_id
+
+    run_config = contents['run_config']
+    if not run_config:
+        raise ValueError('Run configuration missing')
+    metadata = {'replicas': contents.get('replicas', []),
+                'cma_restart': contents.get('cma_restart'),
+                'unit_conversion': contents.get('unit_conversion'),
+                'converted_checkpoint': contents.get('converted_checkpoint')}
+    if legacy_restart:
+        identifier = hashing.build_checkpoint_id(contents)
+    filename_metadata = checkpoint_filename_metadata(path)
+    identifier = (identifier or filename_metadata.get('checkpoint_id')
+                  or checkpoint_id(path) or Path(path).name)
+    fitted = parameters.ModelParameters(contents['parameters']) if load_parameters else None
+    return Checkpoint(fitted, float(contents['total_loss']), run_config, identifier,
+                      os.fspath(path), metadata, filename_metadata)
+
+
+def collect_all_with_failures(results_directory=RESULTS_DIRECTORY, verbose=True, *,
+                              filename_filter=None, include_json=False):
     """Load valid checkpoints and retain errors for each unreadable file."""
     collected = []
     failures = []
-    for root, _, files in os.walk(results_directory):
-        for filename in files:
+    for root, directories, files in os.walk(results_directory):
+        directories.sort()
+        for filename in sorted(files):
             legacy_restart = (
                 Path(root).name == 'cma_restart_minima'
                 and fnmatchcase(filename, 'restart-[0-9][0-9][0-9]-*.json'))
-            # Persisted checkpoints are deliberately extensionless.  Report
-            # artefacts can contain checkpoint-like IDs.  The exception is
-            # the older JSON layout for retained CMA restart minima.
-            if filename.startswith('.') or (Path(filename).suffix and not legacy_restart):
+            # Canonical checkpoints are extensionless. The converted archive
+            # and older restart layouts also use JSON checkpoint files.
+            suffix = Path(filename).suffix
+            annotated_json = (include_json and suffix == '.json'
+                              and ('_from-' in filename or filename.startswith(('loss-', 'cp-'))))
+            if filename.startswith('.') or (suffix and not (legacy_restart or annotated_json)):
                 continue
 
             if verbose:
@@ -243,7 +279,7 @@ def collect_all_with_failures(results_directory=RESULTS_DIRECTORY, verbose=True)
             # checkpoint has its generated ``cp-...`` identifier as a filename
             # component, except for legacy restart minima whose ID is derived
             # from their contents below.
-            checkpoint_ids = [part for part in filename.split('_')
+            checkpoint_ids = [part for part in Path(filename).stem.split('_')
                               if part.startswith('cp-')]
             if legacy_restart:
                 checkpoint_ids = [Path(filename).stem]
@@ -251,37 +287,15 @@ def collect_all_with_failures(results_directory=RESULTS_DIRECTORY, verbose=True)
                 continue
 
             file_path = os.path.join(root, filename)
-            # Read JSON exactly once.  The former implementation first read
-            # this file through ``load_parameter_file`` and then opened it a
-            # second time just to obtain joint-fit metadata.
+            filename_metadata = checkpoint_filename_metadata(file_path)
+            if filename_filter is not None and not filename_filter(filename_metadata):
+                continue
             try:
-                contents = parameters.load_file(file_path)
-                loaded_parameters = parameters.ModelParameters(contents['parameters'])
-                loss = float(contents['total_loss'])
-                run_config = contents['run_config']
-                if legacy_restart:
-                    checkpoint_ids = [hashing.build_checkpoint_id(contents)]
+                collected.append(read_checkpoint(
+                    file_path, legacy_restart=legacy_restart, identifier=checkpoint_ids[0]))
             except Exception as error:
                 failures.append(CheckpointLoadFailure(
-                    file_path, checkpoint_ids[0], str(error),
-                    checkpoint_filename_metadata(file_path)))
-                continue
-            if not run_config:
-                failures.append(CheckpointLoadFailure(
-                    file_path, checkpoint_ids[0], 'Run configuration missing',
-                    checkpoint_filename_metadata(file_path)))
-                continue
-
-            # ``load_parameter_file`` deliberately exposes the common
-            # parameter/loss/config triple.  Joint fits additionally persist
-            # a per-replica solution in the annotated JSON, which is needed
-            # to reproduce every curve in the combined fit.
-            metadata = ({'replicas': contents.get('replicas', []),
-                         'cma_restart': contents.get('cma_restart')}
-                        if isinstance(contents, dict) else {})
-            collected.append(Checkpoint(loaded_parameters, loss, run_config,
-                                        checkpoint_ids[0], file_path, metadata,
-                                        checkpoint_filename_metadata(file_path)))
+                    file_path, checkpoint_ids[0], str(error), filename_metadata))
     if verbose:
         print('done')
     return collected, failures
@@ -298,13 +312,14 @@ def collect_directories_with_failures(directories, verbose=True):
     return collected, failures
 
 
-def collect_all(results_directory=RESULTS_DIRECTORY, verbose=True):
+def collect_all(results_directory=RESULTS_DIRECTORY, verbose=True, *, filename_filter=None, include_json=False):
     """Load every valid annotated checkpoint in ``results_directory``.
 
     Consumers that need to present malformed files can use
     :func:`collect_all_with_failures` alongside the usable checkpoints.
     """
-    collected, failures = collect_all_with_failures(results_directory, verbose)
+    collected, failures = collect_all_with_failures(
+        results_directory, verbose, filename_filter=filename_filter, include_json=include_json)
     if failures:
         failure = failures[0]
         raise ValueError(f'Could not load checkpoint {failure.source}: {failure.error}')
@@ -334,57 +349,12 @@ def collect_best(results_directory=RESULTS_DIRECTORY):
 
 def filter_checkpoints(checkpoints, samples=None, model_ids=None, fit_modes=None,
                        replicas=None, loss_ids=None):
-    """Keep checkpoints matching every supplied command-line filter.
+    """Keep checkpoints matching the common command-line filters."""
+    from candidate_selection import Filters
 
-    Model-ID filters are substrings, so a short model hash can select all of
-    its checkpoints without requiring the full generated identifier. Sample
-    filters also accept shell-style patterns, such as ``137*``.
-    """
-    filters = {
-        'sample': None if samples is None else set(map(str, samples)),
-        'model_id': None if model_ids is None else set(model_ids),
-        'fit_mode': None if fit_modes is None else set(fit_modes),
-        'replica': None if replicas is None else set(map(str, replicas)),
-        'loss_id': None if loss_ids is None else set(loss_ids),
-    }
-    selected = []
-    total = len(checkpoints)
-    count = 0
-    for checkpoint in checkpoints:
-        count += 1
-        print(f'\r{count:6d}/{total:d}, selected {len(selected):5d}', end = '')
-        sample, replica = checkpoint.replica
-        # Keep this public filtering helper usable with the lightweight
-        # checkpoint doubles used by callers and tests.
-        multi_records = getattr(checkpoint, 'multi_replica_results', ())
-        multi_samples = {str(record.get('sample')) for record in multi_records}
-        multi_replicas = {
-            str(value) for record in multi_records
-            for value in (record.get('replica_number'), record.get('replica'))
-            if value is not None
-        }
-        matches_sample = lambda value: any(
-            fnmatchcase(value, pattern) for pattern in filters['sample'])
-        if filters['sample'] is not None and (
-                (not multi_records and not matches_sample(sample))
-                or (multi_records and not any(matches_sample(value)
-                                               for value in multi_samples))):
-            continue
-        if (filters['model_id'] is not None and not any(
-                model_id in checkpoint.model_id
-                for model_id in filters['model_id'])):
-            continue
-        if (filters['fit_mode'] is not None and
-                checkpoint.fit_mode not in filters['fit_mode']):
-            continue
-        if filters['replica'] is not None and (
-                (not multi_records and replica not in filters['replica'])
-                or (multi_records and not multi_replicas & filters['replica'])):
-            continue
-        if filters['loss_id'] is not None and checkpoint.loss_id not in filters['loss_id']:
-            continue
-        selected.append(checkpoint)
-    return selected
+    filters = Filters(samples=samples, model_ids=model_ids, fit_modes=fit_modes,
+                      replicas=replicas, loss_ids=loss_ids)
+    return [checkpoint for checkpoint in checkpoints if filters.matches_checkpoint(checkpoint)]
 
 
 class ReplicaPlotCheckpoint:
@@ -1498,11 +1468,9 @@ def fe3_aceto_diagnostic_figures(checkpoint, model_run, *, suptitle=None, log_sc
             log_scale = log_scale)))
     return figures
 
-def model_variant(cp):
-    variant = model_variant_from_id(cp.model_id)
-    if variant is not None:
-        return variant
-    raise Exception('Model variant not identified: ' + cp.model_id)
+def model_variant(cp, *, variant=None):
+    version = getattr(cp, 'run_config', {}).get('model', {}).get('version')
+    return model_variant_label(cp.model_id, version, variant=variant)
 
 
 def sample_y_limits(sample, relative_padding=0.05):
@@ -1595,6 +1563,16 @@ def plot_fit_measurements(checkpoint, dataset, axes, pools=('CO2', 'CH4')):
     return handles
 
 
+def fit_validation_objective(checkpoint, pathway_model, validation_replica):
+    """Use the checkpoint's objective settings to score the held-out replica."""
+    if checkpoint.fit_mode == 'single':
+        return None
+    return optimizer.build_objective_function(
+        pathway_model, validation_replica, checkpoint.run_config['objective'],
+        t_start=0, t_end=None,
+    )
+
+
 def fit_score_label(checkpoint, objective, validation_objective, run_log,
                     model_label=None):
     """Return the TeX R-squared label used for a model line in a fit plot."""
@@ -1606,7 +1584,7 @@ def fit_score_label(checkpoint, objective, validation_objective, run_log,
         for value, name in r2_values
     )
     if model_label is None:
-        model_label = rf'$\mathrm{{model\ {{{model_variant(checkpoint)}}}}}$'
+        model_label = f'model {model_variant(checkpoint)}'
     return ' '.join((model_label, r2_text))
 
 
@@ -1651,13 +1629,8 @@ def plot_fit(checkpoint, dataset, model_run=None):
     pathway_model, objective, run_log = model_run
     sample, validation_replica, fitted_replicas = fit_replicas(checkpoint, dataset)
     print('plot_fit', sample, validation_replica)
-    validation_objective = optimizer.build_objective_function(
-        pathway_model,
-        validation_replica,
-        checkpoint.run_config['objective'],
-        t_start=0,
-        t_end=None,
-    )
+    validation_objective = fit_validation_objective(
+        checkpoint, pathway_model, validation_replica)
     figure, axes = create_fit_figure()
     handles = plot_fit_measurements(checkpoint, dataset, axes)
 
@@ -1840,12 +1813,14 @@ def multi_replica_model_run(checkpoint, record, dataset):
     return replica, (pathway_model, objective, pathway_model.system_state_log)
 
 
-def plot_multi_checkpoint(checkpoint, dataset):
+def plot_multi_checkpoint(checkpoint, dataset, *, output_root=None, overwrite=True):
     """Plot every replica in one joint fit beneath a shared provenance folder."""
     if not checkpoint.multi_replica_results:
         raise ValueError(
             f'Joint checkpoint {checkpoint.source} has no saved replica solutions.')
     root = multi_plot_directory(checkpoint)
+    if output_root is not None:
+        root = os.path.join(output_root, os.path.basename(root))
     paths = [write_multi_fit_manifest(root, checkpoint)]
     replica_names = ', '.join(
         str(record.get('replica', '?')) for record in checkpoint.multi_replica_results)
@@ -1858,12 +1833,13 @@ def plot_multi_checkpoint(checkpoint, dataset):
             f'replica {replica.replica_number}',
             f'model {model_variant(plot_checkpoint)}',
         ))
-        finish_fit_figure(figure, suptitle)
-        directory, filename = multi_plot_target(checkpoint, replica)
+        default_directory, filename = multi_plot_target(checkpoint, replica)
+        directory = os.path.join(root, os.path.basename(default_directory))
         os.makedirs(directory, exist_ok=True)
-        if plot_enabled('fit'):
+        path = os.path.join(directory, filename + '.png')
+        if plot_enabled('fit') and (overwrite or not os.path.exists(path)):
             figure, _ = plot_fit(plot_checkpoint, dataset, model_run=model_run)
-            path = os.path.join(directory, filename)
+            finish_fit_figure(figure, suptitle)
             figure.savefig(path, dpi=300)
             plt.close(figure)
             paths.append(path)
@@ -1871,9 +1847,9 @@ def plot_multi_checkpoint(checkpoint, dataset):
         def target(number, quantity):
             _, diagnostic_filename = multi_plot_target(
                 checkpoint, replica, number, quantity)
-            return os.path.join(directory, diagnostic_filename)
+            return os.path.join(directory, diagnostic_filename + '.png')
 
         paths.extend(_save_diagnostic_plots(
             plot_checkpoint, model_run, directory, target, suptitle,
-            x_limits=sample_time_limits(replica.sample)))
+            x_limits=sample_time_limits(replica.sample), overwrite=overwrite))
     return paths

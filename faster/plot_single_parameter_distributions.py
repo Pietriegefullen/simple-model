@@ -28,6 +28,7 @@ import matplotlib.pyplot as plt
 from matplotlib.backends.backend_pdf import PdfPages
 import numpy as np
 
+import candidate_selection as selection
 import checkpoint_report as plot_best
 from fit_sample import run
 from USER_VARIABLES import PROJECT_DIRECTORY, RESULTS_DIRECTORY
@@ -37,20 +38,20 @@ DEFAULT_R2_THRESHOLD = 0.8
 PLOTS_PER_PAGE = 12
 
 
-def single_checkpoints(results_directory=RESULTS_DIRECTORY, model_ids=None):
+def single_checkpoints(results_directory=RESULTS_DIRECTORY, model_ids=None, *, filters=None):
     """Return the retained best checkpoint for every requested single fit.
 
     ``plot_best.collect_best`` deliberately keeps one checkpoint per model,
     loss definition, fit mode, and replica.  The additional model-ID filter is
     substring based, matching the convention used by ``collect_best``.
     """
-    checkpoints = [
-        checkpoint for checkpoint in plot_best.collect_best(results_directory)
-        if checkpoint.fit_mode == 'single'
-    ]
-    if model_ids:
-        checkpoints = plot_best.filter_checkpoints(
-            checkpoints, model_ids=model_ids)
+    if filters is None:
+        checkpoints = plot_best.collect_best(results_directory)
+        filters = selection.Filters(model_ids=model_ids, fit_modes=('single',))
+        checkpoints = [cp for cp in checkpoints if filters.matches_checkpoint(cp)]
+    else:
+        checkpoints = plot_best.choose_best(filters.select_checkpoints(results_directory))
+    checkpoints = [cp for cp in checkpoints if cp.fit_mode == 'single']
     return sorted(checkpoints, key=lambda checkpoint: (
         checkpoint.model_id, checkpoint.loss_id, checkpoint.replica))
 
@@ -189,8 +190,7 @@ def parse_args():
                         help='Directory containing annotated checkpoints.')
     parser.add_argument('--r2-threshold', type=float, default=DEFAULT_R2_THRESHOLD,
                         help='Keep fits with combined R² strictly above this value (default: 0.8).')
-    parser.add_argument('--model-id', dest='model_ids', action='append',
-                        help='Generated model-ID substring to include; repeat as needed.')
+    selection.add_arguments(parser)
     parser.add_argument('--output', type=Path,
                         default=Path(PROJECT_DIRECTORY) / 'single_parameter_distributions.pdf')
     parser.add_argument('--rows-csv', type=Path,
@@ -200,7 +200,11 @@ def parse_args():
 
 def main(args=None):
     args = parse_args() if args is None else args
-    checkpoints = single_checkpoints(args.results_directory, args.model_ids)
+    filters = selection.Filters.from_args(args, fit_modes=args.fit_modes or ('single',))
+    checkpoints = single_checkpoints(args.results_directory, filters=filters)
+    if not selection.confirm(checkpoints, args, kind='checkpoint',
+                             label=selection.checkpoint_label):
+        return
     scored = scored_checkpoints(checkpoints, args.r2_threshold)
     rows = parameter_rows(scored)
     plot_count = plot_distributions(rows, args.output, args.r2_threshold)

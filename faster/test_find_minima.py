@@ -58,7 +58,7 @@ class ClusteringTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             with mock.patch.object(find_minima, 'fitted_candidate', side_effect=candidate):
                 result = find_minima.main([
-                    '1366', '6', '--restarts', '2', '--output-root', directory,
+                    '1366', '6', '--yes', '--restarts', '2', '--output-root', directory,
                     '--run-name', 'test-run', '--loss-relative', '.1',
                 ])
             self.assertEqual(len(list((Path(result) / 'candidates').glob('restart-*.json'))), 2)

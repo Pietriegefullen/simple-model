@@ -20,6 +20,7 @@ import matplotlib.pyplot as plt
 from matplotlib.lines import Line2D
 import numpy as np
 
+import candidate_selection as selection
 import data
 import parameters
 import plot
@@ -92,15 +93,6 @@ def _checkpoint_directory_name(checkpoint) -> str:
     return f'{_checkpoint_name(checkpoint)}_loss-{loss:.8g}'
 
 
-def _model_variant(checkpoint) -> str:
-    """Return a readable variant while retaining unknown model identifiers."""
-    try:
-        variant = str(report.model_variant(checkpoint))
-        return str(checkpoint.model_id) if variant == '?' else variant
-    except Exception:
-        return str(checkpoint.model_id)
-
-
 def checkpoint_attributes(checkpoint, comparison_name=None) -> dict[str, str]:
     """Return human-readable checkpoint metadata for titles and legends."""
     sample, separator, replica = checkpoint.replica_name.partition('-')
@@ -108,7 +100,7 @@ def checkpoint_attributes(checkpoint, comparison_name=None) -> dict[str, str]:
         replica = checkpoint.replica_name
     return {
         'checkpoint': _checkpoint_name(checkpoint),
-        'model': comparison_name or _model_variant(checkpoint),
+        'model': report.model_variant(checkpoint, variant=comparison_name),
         'sample': sample,
         'replica': replica,
         'fit': checkpoint.fit_mode,
@@ -122,6 +114,8 @@ def plotted_checkpoint(identifier, source, metadata, run_config, model_run,
     pathway_model, objective, _ = model_run
     effective_config = copy.deepcopy(run_config)
     effective_config['model'] = pathway_model.get_config(only_structure=True)
+    if 'version' in run_config['model']:
+        effective_config['model']['version'] = run_config['model']['version']
     checkpoint = report.Checkpoint(
         parameters=pathway_model.parameters(),
         loss=float(objective.last_call()[-1]),
@@ -168,6 +162,12 @@ def comparison_labels(results: Iterable[Any]) -> tuple[str, list[str]]:
     return ' | '.join(common), labels
 
 
+def comparison_colour(index):
+    """Return the plot colour assigned to a result in selection order."""
+    colours = plt.rcParams['axes.prop_cycle'].by_key()['color']
+    return colours[index % len(colours)]
+
+
 def load_checkpoint(identifier, results_directory=RESULTS_DIRECTORY) -> CheckpointPlot:
     """Resolve and replay one checkpoint without changing it on disk."""
     source = resolve_checkpoint(identifier, results_directory)
@@ -187,7 +187,8 @@ def load_checkpoints(identifiers, results_directory=RESULTS_DIRECTORY):
 def replay_saved_checkpoint(checkpoint) -> CheckpointPlot:
     """Evaluate one checkpoint already selected from the checkpoint catalogue."""
     return CheckpointPlot(checkpoint, run(
-        checkpoint.run_config, checkpoint.parameters, log_prediction=True))
+        copy.deepcopy(checkpoint.run_config), copy.deepcopy(checkpoint.parameters),
+        log_prediction=True))
 
 
 def _expanded_overrides(checkpoint, specification: ComparisonSpec) -> dict[str, Any]:
@@ -268,7 +269,6 @@ def comparison_fit(results: list[CheckpointPlot], dataset):
     """Draw one shared CO2/CH4 fit figure for all checkpoint results."""
     _, labels = comparison_labels(results)
     figure, axes = report.create_fit_figure()
-    colours = plt.rcParams['axes.prop_cycle'].by_key()['color']
     measurements_drawn = set()
     measurement_handles = []
     samples = []
@@ -283,7 +283,7 @@ def comparison_fit(results: list[CheckpointPlot], dataset):
         if measurement_key not in measurements_drawn:
             measurement_handles.extend(report.plot_fit_measurements(checkpoint, dataset, axes))
             measurements_drawn.add(measurement_key)
-        colour = colours[index % len(colours)]
+        colour = comparison_colour(index)
         for pool, axis in axes.items():
             time, values = run_log[pool]
             axis.plot(time, values, color=colour, linewidth=1.5, label=label)
@@ -313,15 +313,15 @@ def comparison_fit_pool(results: list[CheckpointPlot], dataset, pool: str):
     figure, axes = plot.create_figure(plot.FigureSpec(
         axis_names=(pool,), figsize=(5, 5)))
     axis = axes[pool]
-    colours = plt.rcParams['axes.prop_cycle'].by_key()['color']
     measurements_drawn = set()
     measurement_handles = []
+    result_handles = []
     samples = []
 
     for index, (result, label) in enumerate(zip(results, labels)):
         checkpoint = result.checkpoint
-        _, _, run_log = result.model_run
-        sample, _, _ = report.fit_replicas(checkpoint, dataset)
+        pathway_model, objective, run_log = result.model_run
+        sample, validation_replica, _ = report.fit_replicas(checkpoint, dataset)
         samples.append(sample)
         measurement_key = (checkpoint.replica, checkpoint.fit_mode)
         if measurement_key not in measurements_drawn:
@@ -329,15 +329,21 @@ def comparison_fit_pool(results: list[CheckpointPlot], dataset, pool: str):
                 checkpoint, dataset, axes, pools=(pool,)))
             measurements_drawn.add(measurement_key)
         time, values = run_log[pool]
-        axis.plot(time, values, color=colours[index % len(colours)],
-                  linewidth=1.5, label=label)
+        validation_objective = report.fit_validation_objective(
+            checkpoint, pathway_model, validation_replica)
+        score_label = report.fit_score_label(
+            checkpoint, objective, validation_objective, run_log, model_label=label)
+        result_handles.extend(axis.plot(
+            time, values, color=comparison_colour(index),
+            linewidth=1.5, label=score_label))
 
     limits = [report.sample_y_limits(sample).get(pool) for sample in samples]
     limits = [limit for limit in limits if limit is not None]
     y_limits = ({pool: (min(limit[0] for limit in limits),
                         max(limit[1] for limit in limits))} if limits else {})
     report.format_fit_axes(results[0].checkpoint, samples[0], axes, y_limits=y_limits)
-    _legend(axis, labels, measurement_handles)
+    axis.legend(handles=[*measurement_handles, *result_handles],
+                fancybox=False, edgecolor='k', loc='best')
     report.finish_fit_figure(
         figure, _comparison_suptitle(results, f'model fit {pool}'))
     return figure, axes
@@ -369,7 +375,6 @@ def _comparison_quantities(results: list[CheckpointPlot], only=None):
                 (index, name, time, values, vmax.get(pathway), capacity))
 
     figures = {}
-    colours = plt.rcParams['axes.prop_cycle'].by_key()['color']
     for key, curves in quantities.items():
         if only is not None and key != only:
             continue
@@ -381,7 +386,7 @@ def _comparison_quantities(results: list[CheckpointPlot], only=None):
             values = np.asarray(values, dtype=float)
             if name.endswith('_deltaG_r'):
                 values = values * report.GIBBS_ENERGY_SCALE
-            colour = colours[index % len(colours)]
+            colour = comparison_colour(index)
             axis.plot(time, values, color=colour, linewidth=1.5,
                       label=labels[index])
             if vmax is not None and name.endswith('_v'):
@@ -401,6 +406,64 @@ def _comparison_quantities(results: list[CheckpointPlot], only=None):
         figure.tight_layout(rect=(0, 0, 1, .88))
         figures[key] = figure
     return figures
+
+
+ALL_PATHWAYS_DELTA_G = 'All_pathways_deltaG_r'
+
+
+def _pathway_delta_g_curves(run_log):
+    keys = set(run_log.keys())
+    for pathway in report.enabled_pathways():
+        key = f'{pathway}_deltaG_r'
+        if key in keys:
+            time, values = run_log[key]
+            yield pathway, time, values
+
+
+def _comparison_pathway_delta_g(results: list[CheckpointPlot], only=None):
+    """Plot all logged pathway energies on one axis."""
+    if only not in (None, ALL_PATHWAYS_DELTA_G) or not report.plot_enabled('pathway_delta_g'):
+        return {}
+    curves = [
+        (index, pathway, time, np.asarray(values, dtype=float) * report.GIBBS_ENERGY_SCALE)
+        for index, result in enumerate(results)
+        for pathway, time, values in _pathway_delta_g_curves(result.model_run[2])
+    ]
+    if not curves:
+        return {}
+
+    figure, axes = plot.create_figure(plot.FigureSpec(
+        axis_names=('diagnostic',), figsize=(8, 4.5)))
+    axis = axes['diagnostic']
+    styles = ('-', '--', ':', '-.')
+    for index, pathway, time, values in curves:
+        axis.plot(time, values, color=plot.pathway_color(pathway),
+                  linestyle=styles[index % len(styles)], linewidth=1.5)
+    minimum = axis.axhline(GIBBS_MINIMUM * report.GIBBS_ENERGY_SCALE,
+                          color='k', linestyle=':', linewidth=1,
+                          label=r'$\mathrm{Gibbs\ minimum}$')
+    pathways = {pathway for _, pathway, _, _ in curves}
+    handles = [
+        Line2D([], [], color=plot.pathway_color(pathway),
+               label=report.pathway_display_name(pathway))
+        for pathway in report.PATHWAY_PLOT_ORDER if pathway in pathways
+    ]
+    _, labels = comparison_labels(results)
+    if len(labels) > 1:
+        handles.extend(
+            Line2D([], [], color='k', linestyle=styles[index % len(styles)], label=labels[index])
+            for index in dict.fromkeys(index for index, *_ in curves)
+        )
+    axis.legend(handles=[*handles, minimum], fancybox=False, edgecolor='k',
+                loc='best', fontsize='small')
+    axis.set_title(r'$\Delta G_\mathrm{r}$ (all pathways)')
+    axis.set_xlabel(plot.label('time', 'd'))
+    axis.set_ylabel(report.quantity_ylabel(ALL_PATHWAYS_DELTA_G))
+    plot.format_ax(axis)
+    report.constrain_gibbs_axis(axis)
+    figure.suptitle(_comparison_suptitle(results, 'pathway Gibbs energy'))
+    figure.tight_layout(rect=(0, 0, 1, .88))
+    return {ALL_PATHWAYS_DELTA_G: figure}
 
 
 def _comparison_reaction_rate_signatures(results: list[CheckpointPlot], only=None):
@@ -477,7 +540,6 @@ def _comparison_limitation_factors(results: list[CheckpointPlot], only=None):
                 series.setdefault(pathway, []).append((index, factors))
 
     figures = {}
-    colours = plt.rcParams['axes.prop_cycle'].by_key()['color']
     factor_handles = [
         Line2D([], [], color='k', linestyle='--', label=r'$f_{\mathrm{MM}}$'),
         Line2D([], [], color='k', linestyle='-.', label=r'$f_{\mathrm{G}}$'),
@@ -493,7 +555,7 @@ def _comparison_limitation_factors(results: list[CheckpointPlot], only=None):
         axis = axes['diagnostic']
         checkpoint_handles = []
         for index, factors in result_factors:
-            colour = colours[index % len(colours)]
+            colour = comparison_colour(index)
             active = []
             for _, style, values in factors:
                 time, factor = values
@@ -560,6 +622,8 @@ def comparison_figures(results: list[CheckpointPlot], dataset):
     figures.update({name: (figure, None)
                     for name, figure in _comparison_quantities(results).items()})
     figures.update({name: (figure, None)
+                    for name, figure in _comparison_pathway_delta_g(results).items()})
+    figures.update({name: (figure, None)
                     for name, figure in _comparison_reaction_rate_signatures(results).items()})
     figures.update({name: (figure, None)
                     for name, figure in _comparison_limitation_factors(results).items()})
@@ -621,6 +685,10 @@ def comparison_plot_names(results: list[CheckpointPlot], *, split_fit=False) -> 
             'CO2' in keys and any(f'{pathway}_v' in keys
                                    for pathway in report.PATHWAY_PLOT_ORDER))
     names.extend(sorted(quantities))
+    if report.plot_enabled('pathway_delta_g') and any(
+            next(_pathway_delta_g_curves(result.model_run[2]), None) is not None
+            for result in results):
+        names.append(ALL_PATHWAYS_DELTA_G)
     if has_reaction_rate_signature:
         names.extend(('reaction_rate_signature', 'reaction_rate_signature_log'))
     if has_ch4_pathway_production and report.plot_enabled('ch4_pathway_production'):
@@ -642,7 +710,8 @@ def comparison_figure(results: list[CheckpointPlot], dataset, name: str):
         return comparison_fit(results, dataset)
     if name.startswith('fit_') and report.plot_enabled('fit'):
         return comparison_fit_pool(results, dataset, name.removeprefix('fit_'))
-    for builder in (_comparison_quantities, _comparison_reaction_rate_signatures,
+    for builder in (_comparison_quantities, _comparison_pathway_delta_g,
+                    _comparison_reaction_rate_signatures,
                     _comparison_limitation_factors,
                     _comparison_cumulative_gas_production):
         figures = builder(results, only=name)
@@ -763,18 +832,6 @@ def default_output_directory(checkpoints, comparisons=()) -> Path:
     return directory / '__'.join(names)
 
 
-def _add_best_filters(parser) -> None:
-    """Add the selectors used only with ``--best``."""
-    parser.add_argument('--sample', dest='samples', nargs='+', metavar='SAMPLE')
-    parser.add_argument('--model-id', dest='model_ids', nargs='+', metavar='MODEL_ID')
-    parser.add_argument('--fit-mode', dest='fit_modes', nargs='+',
-                        choices=('single', 'split', 'multi'), metavar='FIT_MODE')
-    parser.add_argument('--replica', dest='replicas', nargs='+', metavar='REPLICA')
-    parser.add_argument('--loss-id', dest='loss_ids', nargs='+', metavar='LOSS_ID')
-    parser.add_argument('--dry-run', action='store_true',
-                        help='list selected best checkpoints without plotting')
-
-
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(
         description='Plot one or more saved checkpoints; comparisons share figures.')
@@ -793,23 +850,23 @@ def parse_args(argv=None):
                         help='replace figures that already exist in the target directory')
     parser.add_argument('--results-directory', default=RESULTS_DIRECTORY,
                         help='checkpoint root used for partial IDs')
-    _add_best_filters(parser)
+    selection.add_arguments(parser)
     add_comparison_argument(parser)
     args = parser.parse_args(argv)
     if args.best and args.best_restart:
         parser.error('--best and --best-restart cannot be combined')
-    if (args.best or args.best_restart) == bool(args.checkpoints):
-        parser.error('give checkpoint IDs, or use --best or --best-restart, but not both')
+    if not (args.best or args.best_restart or args.checkpoints or any(
+            getattr(args, field) is not None
+            for field in (*selection.REPLICA_FILTERS, *selection.CHECKPOINT_FILTERS))):
+        parser.error('Give checkpoint IDs, candidate filters, --best, or --best-restart.')
     args.comparisons = parse_comparisons(args.compare)
     return args
 
 
 def best_checkpoints(args):
     """Return the best checkpoints selected by the common command interface."""
-    selected = report.filter_checkpoints(
-        report.collect_all(args.results_directory),
-        samples=args.samples, model_ids=args.model_ids, fit_modes=args.fit_modes,
-        replicas=args.replicas, loss_ids=args.loss_ids)
+    selected = selection.Filters.from_args(args).select_checkpoints(
+        args.results_directory, getattr(args, 'checkpoints', ()))
     return report.choose_best(selected)
 
 
@@ -870,10 +927,8 @@ def best_restart_checkpoints(checkpoints):
 
 def selected_best_checkpoints(args):
     """Return checkpoints chosen by either best-selection command mode."""
-    selected = report.filter_checkpoints(
-        report.collect_all(args.results_directory),
-        samples=args.samples, model_ids=args.model_ids, fit_modes=args.fit_modes,
-        replicas=args.replicas, loss_ids=args.loss_ids)
+    selected = selection.Filters.from_args(args).select_checkpoints(
+        args.results_directory, getattr(args, 'checkpoints', ()))
     return (best_restart_checkpoints(selected) if args.best_restart
             else report.choose_best(selected))
 
@@ -890,7 +945,8 @@ def save_best(checkpoints, args):
                     '--compare does not support joint multi-replica checkpoints; '
                     'select --fit-mode single or split.')
             paths.extend(report.plot_multi_checkpoint(
-                checkpoint, data.get_data_before_day()))
+                checkpoint, data.get_data_before_day(),
+                output_root=args.output_dir, overwrite=args.overwrite))
             continue
         results = add_comparisons([replay_saved_checkpoint(checkpoint)],
                                   args.comparisons)
@@ -904,19 +960,22 @@ def save_best(checkpoints, args):
 
 def main(argv=None):
     args = parse_args(argv)
-    if args.best or args.best_restart:
-        checkpoints = selected_best_checkpoints(args)
-        if args.dry_run:
-            for checkpoint in checkpoints:
-                print(checkpoint.id, checkpoint.model_id, checkpoint.replica_name,
-                      checkpoint.fit_mode)
-            print(f'{len(checkpoints)} checkpoint(s) selected')
-            return checkpoints
+    use_best = args.best or args.best_restart
+    checkpoints = (selected_best_checkpoints(args) if use_best else
+                   selection.Filters.from_args(args).select_checkpoints(
+                       args.results_directory, args.checkpoints))
+    if not selection.confirm(checkpoints, args, kind='checkpoint',
+                             label=selection.checkpoint_label):
+        return checkpoints if args.dry_run else None
+    explicit_comparison = bool(args.checkpoints)
+    if use_best or not explicit_comparison or any(cp.is_multi_replica for cp in checkpoints):
         paths = save_best(checkpoints, args)
-        print(f'Wrote {len(paths)} plot(s) below {PLOT_DIRECTORY}')
+        default_root = (PROJECT_DIRECTORY if any(cp.is_multi_replica for cp in checkpoints)
+                        else PLOT_DIRECTORY)
+        print(f'Wrote {len(paths)} report file(s) below {args.output_dir or default_root}')
         return paths
-    results = add_comparisons(
-        load_checkpoints(args.checkpoints, args.results_directory), args.comparisons)
+    results = add_comparisons([replay_saved_checkpoint(cp) for cp in checkpoints],
+                              args.comparisons)
     directory = args.output_dir or default_output_directory(results, args.comparisons)
     paths = save_plots(results, directory, overwrite=args.overwrite)
     print(f'Wrote {len(paths)} plot(s) to {directory}')

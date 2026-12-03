@@ -22,9 +22,10 @@ from pathlib import Path
 
 import checkpoint_report as report
 import converted_checkpoint
+import candidate_selection as selection
 import data
 import plot_checkpoint
-from USER_VARIABLES import PLOT_DIRECTORY
+from USER_VARIABLES import CONVERTED_CHECKPOINTS_DIRECTORY, PLOT_DIRECTORY
 
 
 def load_converted_checkpoint(path):
@@ -115,7 +116,7 @@ def save_plots(source, document, dataset, output_root, *, overwrite=False,
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('checkpoints', nargs='+', type=Path,
+    parser.add_argument('checkpoints', nargs='*', type=Path,
                         help='One or more converted checkpoint files.')
     parser.add_argument('--output-dir', type=Path,
                         default=Path(PLOT_DIRECTORY) / 'converted_checkpoints',
@@ -124,14 +125,24 @@ def main(argv=None):
                         help='Replace existing PNGs.')
     parser.add_argument('--no-gas-limits', action='store_true',
                         help='Disable the current model’s runaway-gas guard.')
+    parser.add_argument('--results-directory', default=CONVERTED_CHECKPOINTS_DIRECTORY)
+    selection.add_arguments(parser)
     args = parser.parse_args(argv)
+    checkpoints = selection.Filters.from_args(args).select_checkpoints(
+        args.results_directory, args.checkpoints)
+    candidates = [checkpoint for checkpoint in checkpoints
+                  if checkpoint.metadata.get('unit_conversion')]
+    if not selection.confirm(candidates, args, kind='checkpoint',
+                             label=selection.checkpoint_label):
+        return
 
     dataset = data.get_data_before_day()
     saved = []
     failures = []
-    for source in args.checkpoints:
-        document = load_converted_checkpoint(source)
+    for checkpoint in candidates:
+        source = Path(checkpoint.source)
         try:
+            document = load_converted_checkpoint(source)
             paths = save_plots(source, document, dataset, args.output_dir,
                                overwrite=args.overwrite,
                                gas_limits=not args.no_gas_limits)

@@ -26,6 +26,22 @@ class Checkpoint:
 
 
 class ComparisonLabelTest(unittest.TestCase):
+    def test_comparison_distinguishes_same_variant_across_model_versions(self):
+        older = Checkpoint('ONE', model='model-NO3D-GBDS')
+        newer = Checkpoint('TWO', model='model-57H5-6JT2')
+        older.run_config = {'model': {'version': '0.4.3'}}
+        newer.run_config = {'model': {'version': '0.5.0'}}
+        older_patch = Checkpoint('THREE', model='model-UQ5A-WRAI')
+
+        title, labels = plot_checkpoint.comparison_labels([older, newer, older_patch])
+
+        self.assertNotIn('model A', title)
+        self.assertEqual(labels, [
+            'cp-ONE | model A (v0.4.3)',
+            'cp-TWO | model A (v0.5.0)',
+            'cp-THREE | model A (v0.4.2)',
+        ])
+
     def test_common_attributes_move_to_title_and_ids_stay_in_legend(self):
         title, labels = plot_checkpoint.comparison_labels([
             Checkpoint('ONE'), Checkpoint('TWO'),
@@ -178,6 +194,17 @@ class BestRestartCheckpointTest(unittest.TestCase):
 
 
 class ComparisonReplayTest(unittest.TestCase):
+    def test_plotted_checkpoint_preserves_version_of_shared_implementation(self):
+        pathway_model = mock.Mock()
+        pathway_model.get_config.return_value = {'version': '0.4.2'}
+        objective = mock.Mock()
+        objective.last_call.return_value = [0.1]
+        result = plot_checkpoint.plotted_checkpoint(
+            'ONE', 'checkpoint', {}, {'model': {'version': '0.4.1'}},
+            (pathway_model, objective, {}))
+
+        self.assertEqual(result.checkpoint.run_config['model']['version'], '0.4.1')
+
     def test_wildcards_expand_against_checkpoint_parameters(self):
         class Parameters:
             def get_values(self):
@@ -252,6 +279,42 @@ class ComparisonQuantityTest(unittest.TestCase):
         names = plot_checkpoint.comparison_plot_names([result], split_fit=True)
 
         self.assertEqual(names[:2], ['fit_CO2', 'fit_CH4'])
+
+    def test_all_pathway_gibbs_plot_shares_an_axis_across_checkpoints(self):
+        first = plot_checkpoint.CheckpointPlot(
+            Checkpoint('ONE'), (None, None, {
+                'Fe3_deltaG_r': ([0, 1], [-30_000., -20_000.]),
+                'Hydro_deltaG_r': ([0, 1], [-15_000., -10_000.]),
+            }))
+        second = plot_checkpoint.CheckpointPlot(
+            Checkpoint('TWO'), (None, None, {
+                'Fe3_deltaG_r': ([0, 1], [-35_000., -25_000.]),
+            }))
+        results = [first, second]
+        name = 'All_pathways_deltaG_r'
+
+        self.assertIn(name, plot_checkpoint.comparison_plot_names(results, split_fit=True))
+        figure, _ = plot_checkpoint.comparison_figure(results, None, name)
+        self.addCleanup(plt.close, figure)
+        self.assertEqual(len(figure.axes), 1)
+        first_iron, hydro, second_iron, minimum = figure.axes[0].lines
+        self.assertEqual(list(first_iron.get_ydata()), [-30., -20.])
+        self.assertEqual(first_iron.get_color(), second_iron.get_color())
+        self.assertNotEqual(first_iron.get_color(), hydro.get_color())
+        self.assertNotEqual(first_iron.get_linestyle(), second_iron.get_linestyle())
+        threshold = plot_checkpoint.GIBBS_MINIMUM * plot_checkpoint.report.GIBBS_ENERGY_SCALE
+        self.assertEqual(list(minimum.get_ydata()), [threshold, threshold])
+
+    def test_all_pathway_gibbs_plot_requires_an_enabled_logged_pathway(self):
+        result = plot_checkpoint.CheckpointPlot(
+            Checkpoint('ONE'), (None, None, {'Hydro_deltaG_r': ([0, 1], [-20., -10.])}))
+        name = 'All_pathways_deltaG_r'
+
+        self.assertIn(name, plot_checkpoint.comparison_plot_names([result], split_fit=True))
+        with mock.patch.dict(plot_checkpoint.report.PATHWAY_PLOT_FLAGS, {'Hydro': False}):
+            self.assertNotIn(name, plot_checkpoint.comparison_plot_names([result], split_fit=True))
+            with self.assertRaises(KeyError):
+                plot_checkpoint.comparison_figure([result], None, name)
 
     def test_limitation_factors_share_one_pathway_figure(self):
         first = plot_checkpoint.CheckpointPlot(

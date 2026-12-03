@@ -29,12 +29,13 @@ from pathlib import Path
 import matplotlib.pyplot as plt
 import numpy as np
 
+import candidate_selection as selection
 import data
 from checkpoint_io import checkpoint_id, replay_inputs
 from model_factory import build_model
 import optimizer
 import parameters
-from USER_VARIABLES import PROJECT_DIRECTORY
+from USER_VARIABLES import PROJECT_DIRECTORY, RESULTS_DIRECTORY
 
 
 # Hydrolysis and fermentation intentionally share M_Ferm.  They are excluded
@@ -178,7 +179,7 @@ def write_grid_csv(path, biomass_grid, rate_grid, losses):
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('checkpoint', help='full or uniquely resolvable partial checkpoint ID')
+    parser.add_argument('checkpoint', nargs='?', help='full or uniquely resolvable partial checkpoint ID')
     parser.add_argument('pathway', help='Aceto, Fe3, Homo, or Hydro')
     parser.add_argument('--grid-density', type=int, default=61,
                         help='number of points along each logarithmic axis (default: 61)')
@@ -186,13 +187,23 @@ def parse_args(argv=None):
                         help='half-width of the grid in decades around the checkpoint (default: 1)')
     parser.add_argument('--output-dir', type=Path,
                         help='directory for this analysis; default is a dedicated results subdirectory')
+    parser.add_argument('--results-directory', default=RESULTS_DIRECTORY)
+    selection.add_arguments(parser)
     return parser.parse_args(argv)
 
 
 def main(argv=None):
     args = parse_args(argv)
+    checkpoints = selection.Filters.from_args(args).select_checkpoints(
+        args.results_directory, [args.checkpoint] if args.checkpoint else ())
+    if selection.confirm(checkpoints, args, kind='checkpoint', label=selection.checkpoint_label):
+        paths = [plot_surface(args, checkpoint.source) for checkpoint in checkpoints]
+        return paths[0] if len(paths) == 1 else paths
+
+
+def plot_surface(args, source):
     pathway, biomass_name, rate_name = pathway_parameters(args.pathway)
-    source, run_config, fitted_parameters, contents = replay_inputs(args.checkpoint)
+    source, run_config, fitted_parameters, contents = replay_inputs(source)
     if biomass_name not in fitted_parameters or rate_name not in fitted_parameters:
         raise ValueError(f'Checkpoint does not contain {biomass_name} and {rate_name}.')
     biomass_optimum, rate_optimum = float(fitted_parameters[biomass_name]), float(fitted_parameters[rate_name])

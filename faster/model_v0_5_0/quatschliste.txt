@@ -1,0 +1,36 @@
+
+TOC
+======
+    läuft niemals leer
+    läuft nie unter 98-X %, X > 0
+
+
+DOC
+=====
+    läuft immer leer
+
+H2 must stay nanomolar?
+    => bremst effektiv nur die Fermentation
+
+
+Fe3 hat einen Mindestumsatz(zeitraum?)
+
+
+####################
+
+penalties:
+
+####################
+
+- add as opt-in config in objective config
+    => changes loss ID hash.
+- class Penalty(Loss)?
+- new method: add_penalty with weight for Addable? or Objective?
+- Objective.t_eval should check penalties for special t_eval
+- Objective._call should evaluate penalties
+- separate loss value and penalties?
+    => objective.__call__ must evaluate penalties
+       because it goes into black-box optimizers
+    => Penalty 
+
+

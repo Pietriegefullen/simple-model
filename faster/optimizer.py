@@ -546,7 +546,6 @@ class Objective(Addable):
 
         _ = [v.set(p) for v, p in zip(parameters, np.atleast_1d(values))]
         
-        
     def _call(self, transformed_parameters, transformed = True, t_eval = None):
         self._last_evaluation_was_penalized = False
         if isinstance(transformed_parameters, parameters.ModelParameters):

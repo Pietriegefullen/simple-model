@@ -41,7 +41,7 @@ GAS_RUNAWAY_FLOOR = 1.0
 
 
 version_major = '0'
-version_minor = '4.4' # minor 2: Henry's law adjusted
+version_minor = '5.0' # minor 2: Henry's law adjusted
                       #       3: allow zero pool values.
                       #       4: use micromoles per litre of solvent internally.
                       #     4.1: retain evaluated parameter values across rebuilds.
@@ -273,7 +273,7 @@ class Model():
          Parameter('Fe3_CUE',        0.05, scale ='linear', normalize = normalize),
          
          Parameter('Acetate',         200, [100, 2_000], scale = 'log', normalize = normalize),
-         Parameter('Fe3',            150, [100, 100_000], scale = 'log', normalize = normalize),
+         Parameter('Fe3',            150, [100, 10_000], scale = 'log', normalize = normalize),
         
         # if biomass is variable, it must be in micromol per liter
          Parameter('M_Ferm',        1., [.002, 400],  scale = 'log',  normalize = normalize),

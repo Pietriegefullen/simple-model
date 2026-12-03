@@ -3,7 +3,7 @@ import json
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from matplotlib.figure import Figure
 
@@ -50,6 +50,7 @@ class CheckpointFilenameMetadataTest(unittest.TestCase):
             '/results/loss-ABCD_model-EFGH_1351_4_split_loss-1_run-IJK_cp-LMN')
 
         self.assertEqual(metadata, {
+            'loss_id': 'loss-ABCD',
             'model_id': 'model-EFGH',
             'run_id': 'run-IJK',
             'checkpoint_id': 'cp-LMN',
@@ -174,6 +175,11 @@ class InspectorFilterTest(unittest.TestCase):
         self.assertEqual(model_inspector.filter_checkpoints(
             checkpoints, {'sample': '1354 | 1352', 'fit_mode': 'SPLIT | multi'}),
             [checkpoints[1]])
+
+    def test_sample_filter_accepts_a_glob_with_a_numeric_bound(self):
+        checkpoints = [self.Checkpoint(sample) for sample in ('1358', '1359', '1360', '2360')]
+        self.assertEqual(model_inspector.filter_checkpoints(
+            checkpoints, {'sample': '13*>=1359'}), checkpoints[1:3])
 
     def test_empty_or_filter_does_not_access_unused_ids(self):
         checkpoint = self.Checkpoint('1354')
@@ -322,6 +328,100 @@ class PlotScaleTest(unittest.TestCase):
         model_inspector.apply_plot_y_scale(figure, log_y=False)
 
         self.assertEqual(axis.get_yscale(), 'linear')
+
+
+class ParameterBoundsTest(unittest.TestCase):
+    def test_selects_available_catalogues_without_moving_an_outlying_value(self):
+        inspector = object.__new__(model_inspector.ModelInspector)
+        tcl = model_inspector.tk.Tcl()
+        inspector.bounds_preset = model_inspector.tk.StringVar(master=tcl)
+        inspector.preferred_bounds = 'hypothesis'
+        inspector.include_manual = Mock()
+        inspector.bounds_picker = Mock()
+        inspector.controls = {}
+        inspector.parameter_body = Mock(winfo_children=lambda: [])
+        inspector._clear_caches = Mock()
+        inspector._add_parameter_control = Mock()
+        checkpoint = SimpleNamespace(
+            run_config={'model': {'version': '0.5.0'},
+                        'chosen': {'pathways': ['Fe3']}},
+            parameters=model_inspector.parameters.ModelParameters({'Fe3': 1_000_000.0}),
+        )
+
+        inspector.load_parameters(checkpoint)
+        self.assertEqual(inspector.bounds_preset.get(), 'hypothesis')
+        expected = {
+            'hypothesis': (100, 100_000, 'log'),
+            'default': (0, 300, 'linear'),
+            'converted': (1_110, 659_000, 'linear'),
+        }
+        parameter = inspector.working_parameters['Fe3']
+        inspector.include_manual.reset_mock()
+        for preset, bounds in expected.items():
+            with self.subTest(preset=preset):
+                inspector._add_parameter_control.reset_mock()
+                inspector.bounds_preset.set(preset)
+                inspector._bounds_selected()
+                self.assertIn((parameter, bounds), [
+                    call.args[1:] for call in inspector._add_parameter_control.call_args_list])
+                control = model_inspector.ParameterControl(
+                    parameter, Mock(), Mock(), Mock(),
+                    Mock(get=lambda: str(bounds[0])), Mock(get=lambda: str(bounds[1])),
+                    bounds[2])
+                inspector._set_slider_from_parameter(control)
+                control.position.set.assert_called_once_with(1000.0)
+                self.assertEqual(parameter.value, 1_000_000.0)
+        inspector.include_manual.set.assert_not_called()
+
+    def test_new_named_model_catalogue_is_discovered(self):
+        class Model:
+            @classmethod
+            def narrow_model_parameters(cls, normalized):
+                return [model_inspector.parameters.Parameter('test', 2, (1, 3))]
+
+        catalogues = model_inspector.parameter_bound_catalogues(Model(), [], True)
+
+        self.assertEqual(catalogues['narrow'], {'test': (1, 3, 'log')})
+
+
+class ParameterComparisonTest(unittest.TestCase):
+    def test_selecting_additional_checkpoints_keeps_the_active_editor(self):
+        inspector = object.__new__(model_inspector.ModelInspector)
+        first = SimpleNamespace(id='cp-FIRST', parameters=Mock(get_values=lambda: {'Fe3': 1}))
+        failed = model_inspector.FailedCheckpoint('broken', 'cp-BROKEN', 'bad file', {})
+        second = SimpleNamespace(id='cp-SECOND', parameters=Mock(get_values=lambda: {'Fe3': 2}))
+        inspector.displayed = [first, failed, second]
+        inspector.catalogue = Mock(curselection=lambda: (0, 1, 2))
+        inspector.active_checkpoint = first
+        inspector._coloured_catalogue_rows = []
+        inspector.load_parameters = Mock()
+        inspector.controls = {'Fe3': Mock()}
+        inspector._show_parameter_comparisons = Mock()
+
+        with patch.object(model_inspector.plot_checkpoint, 'comparison_colour',
+                          side_effect=['#112233', '#eecc77']):
+            inspector._checkpoint_selected()
+
+        self.assertEqual(inspector.parameter_comparisons, [
+            ('cp-FIRST', '#112233', {'Fe3': 1}), ('cp-SECOND', '#eecc77', {'Fe3': 2}),
+        ])
+        self.assertEqual([call.args[0] for call in inspector.catalogue.itemconfigure.call_args_list],
+                         [0, 2])
+        inspector.load_parameters.assert_not_called()
+        inspector._show_parameter_comparisons.assert_called_once_with(inspector.controls['Fe3'])
+
+    def test_tracks_share_log_bounds_and_display_values_outside_them(self):
+        canvas = Mock(winfo_width=lambda: 500)
+        model_inspector.draw_comparison_sliders(
+            canvas, [('low', 'red', 0.1), ('mid', 'blue', 10), ('high', 'green', 120),
+                     ('missing', 'orange', None)],
+            (1, 100), True, 'black')
+
+        thumbs = [(call.args[0] + 4, call.kwargs['fill'])
+                  for call in canvas.create_oval.call_args_list]
+        self.assertEqual(thumbs, [(132, 'red'), (272, 'blue'), (412, 'green')])
+        self.assertEqual([call.kwargs['text'] for call in canvas.create_text.call_args_list],
+                         ['low', '← 0.1', 'mid', '10', 'high', '120 →', 'missing', '—'])
 
 
 class DirectCheckpointTest(unittest.TestCase):

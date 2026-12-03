@@ -3,6 +3,8 @@ import unittest
 import numpy as np
 
 import fpca
+from argparse import Namespace
+from candidate_selection import confirm
 
 
 class FunctionalPCATest(unittest.TestCase):
@@ -49,7 +51,7 @@ class FunctionalPCATest(unittest.TestCase):
             fpca.functional_pca(signatures, [0., 1., 2.], 3)
 
     def test_confirmation_accepts_yes(self):
-        fpca.confirm(2, input_function=lambda _: 'yes')
+        self.assertTrue(confirm([1, 2], Namespace(), input_function=lambda _: 'yes'))
 
 
 if __name__ == '__main__':

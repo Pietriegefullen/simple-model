@@ -1,6 +1,7 @@
 import fnmatch
 import os
 
+import candidate_selection as selection
 import data
 import system
 import optimizer
@@ -369,20 +370,19 @@ def fit(chosen, objective_config, algo_config, init_config, model_version,
 
     return pathway_model, total_objective, run_log
 
-if __name__ == '__main__':
-    args = user_input.parse_args_fit()
+def fit_candidate(args, replica, mode):
     algorithm_name = ('Powell' if args.local else
                       {'de': 'differential_evolution',
                        'cma-es': 'cma_es'}[args.algorithm])
 
     chosen = {
-            'sample':                   args.sample,
-            'validation_replica':       args.validation_replica, 
+            'sample':                   int(replica.sample.sample_name),
+            'validation_replica':       int(replica.replica_number),
             
             't_start':                  args.t_start,
             't_end':                    args.t_end,
             
-            'fit_mode':                 'single' if args.single else 'split',
+            'fit_mode':                 mode,
             'pathways':                 ['Hydrolysis',
                                          'Fermentation',
                                          'Hydro',
@@ -460,5 +460,23 @@ if __name__ == '__main__':
         # stored for the same run configuration.
         ignore_existing_checkpoints = (args.default or args.converted_envelope or args.hypothesis
                                        or args.estimate))
-    
-    
+
+
+def main(argv=None):
+    args = user_input.parse_args_fit(argv)
+    dataset = data.get_data_before_day()
+    filters = selection.Filters.from_args(args, dataset=dataset)
+    replicas = filters.select_replicas(dataset)
+    if args.sample is not None:
+        replicas = [replica for replica in replicas
+                    if selection.replica_label(replica) == f'{args.sample}/{args.validation_replica}']
+    candidates = [(replica, mode) for replica in replicas for mode in args.fit_modes
+                  if mode != 'split' or len(replica.sample.replicas) > 1]
+    if selection.confirm(candidates, args, kind='fit',
+                         label=lambda job: f'{selection.replica_label(job[0])}  {job[1]}'):
+        for replica, mode in candidates:
+            fit_candidate(args, replica, mode)
+
+
+if __name__ == '__main__':
+    main()

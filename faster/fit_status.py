@@ -15,7 +15,6 @@ save the same terminal-friendly report to a file.
 
 import argparse
 import json
-import re
 import sys
 from collections import defaultdict
 from dataclasses import dataclass
@@ -23,10 +22,13 @@ from pathlib import Path
 
 import numpy as np
 
+import candidate_selection as selection
+import checkpoint_report
+from checkpoint_io import checkpoint_id as checkpoint_identifier
 import data
 import hashing
 import parameters
-from model_variants import model_variant_from_id
+from model_variants import model_variant_label
 from USER_VARIABLES import RESULTS_DIRECTORY
 
 
@@ -50,24 +52,21 @@ class FitResult:
     local_minima: int = 1
 
 
-def checkpoint_files(results_directory, model_ids=None, fit_modes=None, exclude_polish=False):
+def checkpoint_files(results_directory, model_ids=None, fit_modes=None, exclude_polish=False,
+                     *, filters=None):
     """Yield parseable annotated checkpoint files below *results_directory*."""
-    for path in Path(results_directory).rglob('*'):
+    filters = filters or selection.Filters(model_ids=model_ids, fit_modes=fit_modes)
+    explicit = filters.explicit_paths(results_directory)
+    paths = explicit or Path(results_directory).rglob('*')
+    for path in paths:
         if not path.is_file() or path.name.startswith('.'):
             continue
         if exclude_polish and 'joint_polish' in path.parts:
             continue
-        # Canonical names embed the model and fit mode.  Legacy restart
-        # names inherit these fields from their containing run directory.
-        name = path.name
-        if path.parent.name == 'cma_restart_minima':
-            name = path.parent.parent.name
-        model_match = re.search(r'(?:^|_)(model-[^_]+)(?=_|$)', name)
-        mode_match = re.search(r'(?:^|_)(single|split|multi)(?=_|$)', name)
-        if model_ids is not None and model_match and not any(
-                partial in model_match.group(1) for partial in model_ids):
-            continue
-        if fit_modes is not None and mode_match and mode_match.group(1) not in fit_modes:
+        # Older restart files inherit the canonical fields from the run directory.
+        name = path.parent.parent.name if path.parent.name == 'cma_restart_minima' else path.name
+        metadata = checkpoint_report.checkpoint_filename_metadata(name)
+        if not filters.matches_filename(metadata):
             continue
         # Unknown/renamed files fall back to payload checks for compatibility.
         try:
@@ -77,7 +76,28 @@ def checkpoint_files(results_directory, model_ids=None, fit_modes=None, exclude_
             continue
         if isinstance(checkpoint, dict) and {
                 'parameters', 'total_loss', 'run_config'}.issubset(checkpoint):
-            yield path, checkpoint
+            try:
+                if not checkpoint['run_config']:
+                    yield path, checkpoint
+                    continue
+                entry = checkpoint_report.checkpoint_from_document(
+                    path, checkpoint, load_parameters=False)
+                if filters.matches_checkpoint(entry):
+                    yield path, checkpoint
+            except (KeyError, TypeError, ValueError):
+                continue
+
+
+def score_fields(checkpoint):
+    """Retain the fields needed for reporting while the user reviews the selection."""
+    fields = {key: checkpoint[key] for key in ('run_config', 'total_loss', 'replicas', 'cma_restart')
+              if key in checkpoint}
+    if isinstance(fields.get('replicas'), list):
+        fields['replicas'] = [
+            {key: record[key] for key in ('sample', 'replica_number', 'r2') if key in record}
+            if isinstance(record, dict) else record for record in fields['replicas']
+        ]
+    return fields
 
 
 def _transform_for(replica, pool, transform_names):
@@ -131,20 +151,8 @@ def observed_variance(dataset, chosen, objective_config):
     return total
 
 
-def _variant(model_id):
-    """Return the short, human-readable variant label for a model ID."""
-    return model_variant_from_id(model_id) or f'unknown ({model_id})'
-
-
-def checkpoint_identifier(path):
-    """Return the generated ID from a normal or CMA-restart checkpoint."""
-    match = re.search(
-        r'(?:^|[_-])cp-([A-Za-z0-9]{4}-[A-Za-z0-9]{4})(?=$|_restart-)',
-        Path(path).name)
-    return None if match is None else match.group(1)
-
-
-def best_results(results_directory, dataset, model_ids=None, fit_modes=None):
+def best_results(results_directory, dataset, model_ids=None, fit_modes=None, *,
+                 candidates=None, filters=None):
     """Return the highest total R² for every mode/variant/sample/replica.
 
     The cache key includes the complete objective and split configuration: two
@@ -160,8 +168,9 @@ def best_results(results_directory, dataset, model_ids=None, fit_modes=None):
     restart_minima = defaultdict(set)
     best_multi = {}
     errors = []
-    for path, checkpoint in checkpoint_files(
-            results_directory, model_ids=model_ids, fit_modes=fit_modes):
+    if candidates is None:
+        candidates = checkpoint_files(results_directory, model_ids=model_ids, fit_modes=fit_modes)
+    for path, checkpoint in candidates:
         try:
             run_config = checkpoint['run_config']
             chosen = run_config['chosen']
@@ -169,9 +178,10 @@ def best_results(results_directory, dataset, model_ids=None, fit_modes=None):
                 continue
             objective_config = run_config['objective']
             model_id = hashing.build_model_id(run_config['model'])
-            if model_ids is not None and not any(
-                    partial_id in model_id for partial_id in model_ids):
+            if model_ids is not None and not selection.matches(
+                    model_id, selection.alternatives(model_ids), partial=True):
                 continue
+            variant = model_variant_label(model_id, run_config['model'].get('version'))
             if chosen['fit_mode'] == 'multi':
                 records = checkpoint.get('replicas')
                 if not isinstance(records, list):
@@ -183,7 +193,7 @@ def best_results(results_directory, dataset, model_ids=None, fit_modes=None):
                 # Selecting by individual R² values would mix local solutions
                 # that were produced with different shared parameters.
                 if previous is None or loss < previous[0]:
-                    best_multi[group] = (loss, path, records, model_id)
+                    best_multi[group] = (loss, path, records, variant)
                 continue
             cache_key = json.dumps(
                 {'chosen': chosen, 'objective': objective_config}, sort_keys=True,
@@ -195,7 +205,7 @@ def best_results(results_directory, dataset, model_ids=None, fit_modes=None):
             if not np.isfinite(denominator) or denominator == 0:
                 raise ValueError('total observed variance is zero or non-finite')
             r2 = 1 - float(checkpoint['total_loss']) / denominator
-            key = (str(chosen['fit_mode']), _variant(model_id),
+            key = (str(chosen['fit_mode']), variant,
                    str(chosen['sample']), str(chosen['validation_replica']))
             # Unlike the generated run ID, this also works for older
             # checkpoints whose model configuration predates ID validation.
@@ -209,21 +219,22 @@ def best_results(results_directory, dataset, model_ids=None, fit_modes=None):
         except (KeyError, TypeError, ValueError, FloatingPointError) as error:
             errors.append(f'{path}: {error}')
 
-    for _, (loss, path, records, model_id) in best_multi.items():
-        del loss
+    for _, path, records, variant in best_multi.values():
         for record in records:
             try:
                 sample = str(record['sample'])
                 replica = str(record['replica_number'])
+                if filters is not None and not filters.matches_replica(sample, replica):
+                    continue
                 r2 = float(record['r2'])
                 if not np.isfinite(r2):
                     raise ValueError('R² is non-finite')
             except (KeyError, TypeError, ValueError) as error:
                 errors.append(f'{path}: invalid multi-replica result {record!r}: {error}')
                 continue
-            key = ('multi', _variant(model_id), sample, replica)
+            key = ('multi', variant, sample, replica)
             best[key] = (FitResult(
-                sample, replica, 'multi', _variant(model_id), r2, path), None)
+                sample, replica, 'multi', variant, r2, path), None)
     results = []
     for key, (result, run_id) in best.items():
         minima = restart_minima[(key, run_id)]
@@ -234,7 +245,7 @@ def best_results(results_directory, dataset, model_ids=None, fit_modes=None):
 
 
 def polished_results(results_directory, dataset, model_ids=None,
-                     single_model_ids=None, include_scope=False):
+                     single_model_ids=None, include_scope=False, *, candidates=None, filters=None):
     """Return polished replica results beside their ordinary single-fit R².
 
     The parent multi-fit is selected by its outer (global) loss.  Only then
@@ -244,15 +255,17 @@ def polished_results(results_directory, dataset, model_ids=None,
     root = Path(results_directory)
     best_outer = {}
     errors = []
-    for path, checkpoint in checkpoint_files(root, model_ids=model_ids, fit_modes=('multi',)):
+    if candidates is None:
+        candidates = checkpoint_files(root, model_ids=model_ids, fit_modes=('multi',))
+    for path, checkpoint in candidates:
         try:
             run_config = checkpoint['run_config']
             chosen = run_config['chosen']
             if chosen['fit_mode'] != 'multi':
                 continue
             model_id = hashing.build_model_id(run_config['model'])
-            if model_ids is not None and not any(
-                    partial_id in model_id for partial_id in model_ids):
+            if model_ids is not None and not selection.matches(
+                    model_id, selection.alternatives(model_ids), partial=True):
                 continue
             source_id = checkpoint_identifier(path)
             if source_id is None:
@@ -271,11 +284,12 @@ def polished_results(results_directory, dataset, model_ids=None,
     polished = {}
     selected_model_ids = set()
     polished_scope = set()
-    for _, (_, source_id, model_id, records) in best_outer.items():
+    for _, source_id, model_id, records in best_outer.values():
         for record in records:
             try:
-                polished_scope.add((str(record['sample']),
-                                    str(record['replica_number'])))
+                pair = (str(record['sample']), str(record['replica_number']))
+                if filters is None or filters.matches_replica(*pair):
+                    polished_scope.add(pair)
             except (KeyError, TypeError):
                 errors.append(f'{source_id}: invalid multi-replica result {record!r}')
         polished_root = root / 'joint_polish' / f'cp-{source_id}'
@@ -286,7 +300,9 @@ def polished_results(results_directory, dataset, model_ids=None,
             try:
                 run_config = checkpoint['run_config']
                 chosen = run_config['chosen']
-                if chosen['fit_mode'] != 'single':
+                if chosen['fit_mode'] != 'single' or (
+                        filters is not None and not filters.matches_replica(
+                            chosen['sample'], chosen['validation_replica'])):
                     continue
                 objective_config = run_config['objective']
                 cache_key = json.dumps(
@@ -301,7 +317,8 @@ def polished_results(results_directory, dataset, model_ids=None,
                 r2 = 1 - float(checkpoint['total_loss']) / denominator
                 key = (source_id, str(chosen['sample']),
                        str(chosen['validation_replica']))
-                result = FitResult(key[1], key[2], 'polished', _variant(model_id),
+                variant = model_variant_label(model_id, run_config['model'].get('version'))
+                result = FitResult(key[1], key[2], 'polished', variant,
                                    r2, path)
                 if key not in polished or result.total_r2 > polished[key].total_r2:
                     polished[key] = result
@@ -320,7 +337,9 @@ def polished_results(results_directory, dataset, model_ids=None,
                 continue
             run_config = checkpoint['run_config']
             chosen = run_config['chosen']
-            if chosen['fit_mode'] != 'single':
+            if chosen['fit_mode'] != 'single' or (
+                    filters is not None and not filters.matches_replica(
+                        chosen['sample'], chosen['validation_replica'])):
                 continue
             model_id = hashing.build_model_id(run_config['model'])
             if single_model_ids is not None:
@@ -341,7 +360,8 @@ def polished_results(results_directory, dataset, model_ids=None,
             r2 = 1 - float(checkpoint['total_loss']) / denominator
             key = (model_id, str(chosen['sample']),
                    str(chosen['validation_replica']))
-            result = FitResult(key[1], key[2], 'single', _variant(model_id),
+            variant = model_variant_label(model_id, run_config['model'].get('version'))
+            result = FitResult(key[1], key[2], 'single', variant,
                                r2, path)
             if key not in singles or result.total_r2 > singles[key].total_r2:
                 singles[key] = result
@@ -353,15 +373,18 @@ def polished_results(results_directory, dataset, model_ids=None,
     return results, errors
 
 
-def expected_replicas(dataset, omit_sample_prefixes=()):
+def expected_replicas(dataset, omit_sample_prefixes=(), *, filters=None):
     """Return usable samples and replicas, excluding any requested prefixes."""
-    return [
-        (str(sample.sample_name), tuple(str(replica.replica_number)
-                                        for replica in sample.replicas))
-        for sample in dataset.samples
-        if sample.has_replicas() and not str(sample.sample_name).startswith(
-            tuple(omit_sample_prefixes))
-    ]
+    samples = []
+    for sample in dataset.samples:
+        name = str(sample.sample_name)
+        if name.startswith(tuple(omit_sample_prefixes)):
+            continue
+        replicas = tuple(str(replica.replica_number) for replica in sample.replicas
+                         if filters is None or filters.matches_replica(name, replica.replica_number))
+        if replicas:
+            samples.append((name, replicas))
+    return samples
 
 
 def replica_columns(samples):
@@ -394,9 +417,9 @@ def format_result_cell(result, highlight_threshold, color, width):
 
 def format_report(results, dataset, fit_modes=None, variants=None,
                   highlight_threshold=DEFAULT_HIGHLIGHT_THRESHOLD, color=False,
-                  omit_sample_prefixes=()):
+                  omit_sample_prefixes=(), filters=None):
     """Format a matrix of best R² values, with ``--`` for fits still missing."""
-    all_replicas = expected_replicas(dataset, omit_sample_prefixes)
+    all_replicas = expected_replicas(dataset, omit_sample_prefixes, filters=filters)
     columns = replica_columns(all_replicas)
     values = {(result.fit_mode, result.variant, result.sample, result.replica): result
               for result in results}
@@ -480,16 +503,13 @@ def format_polished_comparison(results, dataset, highlight_threshold,
     return '\n'.join(lines)
 
 
-def parse_args():
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--results', default=RESULTS_DIRECTORY,
+    parser.add_argument('--results-directory', '--results', dest='results', default=RESULTS_DIRECTORY,
                         help='Checkpoint directory to inspect (default: results).')
     parser.add_argument('--output', type=Path,
                         help='Optional text file to receive the report.')
-    parser.add_argument('--fit-mode', action='append', dest='fit_modes',
-                        help='Only report this fit mode; may be repeated.')
-    parser.add_argument('--model-id', action='append', dest='model_ids',
-                        help='Only include model IDs containing this text; may be repeated.')
+    selection.add_arguments(parser)
     parser.add_argument('--polished', action='store_true',
                         help=('Compare ordinary single fits with the best polished replica '
                               'fits belonging to each best global multi-fit checkpoint.'))
@@ -501,36 +521,50 @@ def parse_args():
                         default=DEFAULT_HIGHLIGHT_THRESHOLD,
                         help='Mark R² values below this value (default: 0.8).')
     parser.add_argument('--omit-samples-starting-with', nargs='+', metavar='PREFIX',
-                        default=('2','3'),
+                        default=None,
                         help='Omit overview rows whose sample IDs start with these prefixes.')
     parser.add_argument('--color', choices=('auto', 'always', 'never'),
                         default='auto',
                         help='Use ANSI highlighting: auto for a terminal, always, or never.')
-    return parser.parse_args()
+    return parser.parse_args(argv)
 
 
-def main():
-    args = parse_args()
+def main(argv=None):
+    args = parse_args(argv)
     if args.single_model_ids and not args.polished:
         raise ValueError('--single-model-id requires --polished')
     dataset = data.get_data_before_day()
+    modes = args.fit_modes or (('multi',) if args.polished else ())
+    filters = selection.Filters.from_args(args, dataset=dataset, fit_modes=modes)
+    if args.polished and filters.fit_modes != ('multi',):
+        raise ValueError('--polished uses multi-fit candidates.')
+    omit_prefixes = args.omit_samples_starting_with
+    if omit_prefixes is None:
+        omit_prefixes = () if filters.has_replica_filters else ('2', '3')
+    candidates = [
+        (path, score_fields(checkpoint))
+        for path, checkpoint in checkpoint_files(args.results, filters=filters)
+    ]
+    if not selection.confirm(candidates, args, kind='checkpoint',
+                             label=lambda candidate: candidate[0].name):
+        return
     if args.polished:
         results, errors, polished_scope = polished_results(
-            args.results, dataset, args.model_ids, args.single_model_ids,
-            include_scope=True)
+            args.results, dataset, single_model_ids=args.single_model_ids,
+            include_scope=True, candidates=candidates, filters=filters)
     else:
-        results, errors = best_results(args.results, dataset, args.model_ids, args.fit_modes)
+        results, errors = best_results(args.results, dataset, candidates=candidates, filters=filters)
     color = args.color == 'always' or (args.color == 'auto' and sys.stdout.isatty())
     if args.polished:
         report = format_polished_comparison(
             results, dataset, args.highlight_threshold, color=color,
-            omit_sample_prefixes=args.omit_samples_starting_with,
+            omit_sample_prefixes=omit_prefixes,
             polished_scope=polished_scope)
     else:
         report = format_report(
-            results, dataset, fit_modes=args.fit_modes,
+            results, dataset, fit_modes=filters.fit_modes or None,
             highlight_threshold=args.highlight_threshold, color=color,
-            omit_sample_prefixes=args.omit_samples_starting_with)
+            omit_sample_prefixes=omit_prefixes, filters=filters)
     print(report)
     if errors:
         print(f'\nSkipped {len(errors)} checkpoint(s) that could not be interpreted.')
@@ -542,13 +576,13 @@ def main():
         if args.polished:
             plain_report = format_polished_comparison(
                 results, dataset, args.highlight_threshold,
-                omit_sample_prefixes=args.omit_samples_starting_with,
+                omit_sample_prefixes=omit_prefixes,
                 polished_scope=polished_scope)
         else:
             plain_report = format_report(
-                results, dataset, fit_modes=args.fit_modes,
+                results, dataset, fit_modes=filters.fit_modes or None,
                 highlight_threshold=args.highlight_threshold,
-                omit_sample_prefixes=args.omit_samples_starting_with)
+                omit_sample_prefixes=omit_prefixes, filters=filters)
         args.output.write_text(plain_report + '\n')
 
 

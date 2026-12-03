@@ -16,6 +16,7 @@ from pathlib import Path
 
 import numpy as np
 
+import candidate_selection as selection
 import checkpoint_report
 from checkpoint_io import checkpoint_id
 from fit_sample import run
@@ -230,9 +231,10 @@ def write_pca(destination, accepted):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('sample')
-    parser.add_argument('replica')
-    parser.add_argument('--results-dir', default=RESULTS_DIRECTORY)
+    parser.add_argument('sample', nargs='?')
+    parser.add_argument('replica', nargs='?')
+    selection.add_arguments(parser)
+    parser.add_argument('--results-directory', '--results-dir', dest='results_dir', default=RESULTS_DIRECTORY)
     parser.add_argument('--output-root', default='minima')
     parser.add_argument('--run-name', default='minima')
     parser.add_argument('--restarts', type=int,
@@ -253,14 +255,31 @@ def main(argv=None):
         if getattr(args, name) < 0:
             parser.error('--' + name.replace('_', '-') + ' must be non-negative.')
 
-    checkpoints = [candidate for candidate in checkpoint_report.collect_all(
-        args.results_dir, verbose=False)
-        if candidate.replica == (str(args.sample), str(args.replica))]
-    checkpoints.sort(key=lambda candidate: candidate.loss)
-    if args.restarts is not None:
-        checkpoints = checkpoints[:args.restarts]
-    if not checkpoints:
-        raise ValueError(f'No checkpoints found for sample {args.sample}, replica {args.replica}.')
+    if (args.sample is None) != (args.replica is None):
+        parser.error('Supply both positional SAMPLE and REPLICA, or use candidate filters.')
+    filters = selection.Filters.from_args(
+        args, samples=args.samples or ([args.sample] if args.sample is not None else None))
+    groups = {}
+    for candidate in filters.select_checkpoints(args.results_dir):
+        if candidate.fit_mode == 'multi':
+            continue
+        if args.sample is not None and candidate.replica != (args.sample, args.replica):
+            continue
+        groups.setdefault(candidate.replica, []).append(candidate)
+    for key, checkpoints in groups.items():
+        groups[key] = sorted(checkpoints, key=lambda cp: cp.loss)[:args.restarts]
+    candidates = [candidate for checkpoints in groups.values() for candidate in checkpoints]
+    if not selection.confirm(candidates, args, kind='checkpoint',
+                             label=selection.checkpoint_label):
+        return
+    destination = Path(args.output_root) / args.run_name
+    outputs = [analyze_group(args, checkpoints, destination if len(groups) == 1
+                             else destination / '-'.join(key))
+               for key, checkpoints in groups.items()]
+    return outputs[0] if len(outputs) == 1 else outputs
+
+
+def analyze_group(args, checkpoints, destination):
     args._checkpoints = checkpoints
     args._parameter_names = sorted({name for candidate in checkpoints
                                     for name in candidate.parameters.get_values()})
@@ -268,7 +287,6 @@ def main(argv=None):
     args._parameter_names = [name for name in args._parameter_names if all(
         name in candidate.parameters.get_values() for candidate in checkpoints)]
 
-    destination = Path(args.output_root) / args.run_name
     (destination / 'candidates').mkdir(parents=True, exist_ok=True)
     candidates = []
     for restart in range(len(checkpoints)):

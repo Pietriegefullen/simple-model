@@ -17,6 +17,7 @@ import json
 import math
 from pathlib import Path
 
+import candidate_selection as selection
 import fit_replicas
 import fit_sample
 import parameters
@@ -249,11 +250,10 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(
         description=('Polish local replica parameters from a saved multi-fit '
                      'checkpoint while freezing its shared values.'))
-    parser.add_argument('checkpoint',
+    parser.add_argument('checkpoints', nargs='*',
                         help='Multi-fit checkpoint path or unique full/partial cp-ID.')
-    parser.add_argument('--replicas', nargs='+', metavar='SAMPLE_REPLICA',
-                        help=('Full replica IDs to polish, e.g. 13514 or 1351/4; '
-                              'default is all.'))
+    selection.add_arguments(parser)
+    parser.add_argument('--results-directory', default=RESULTS_DIRECTORY)
     parser.add_argument('--sigma', type=float, default=DEFAULT_SIGMA,
                         help='Initial CMA-ES step in unit-bound coordinates (default: 0.10).')
     parser.add_argument('--max-evaluations', type=int, default=DEFAULT_MAX_EVALUATIONS,
@@ -268,8 +268,6 @@ def parse_args(argv=None):
                               'R2 strictly above this threshold.'))
     parser.add_argument('--output-root',
                         help="Result root; default is this project's results directory.")
-    parser.add_argument('--dry-run', action='store_true',
-                        help='Validate the checkpoint and report selected replicas without fitting.')
     args = parser.parse_args(argv)
     if args.sigma <= 0:
         parser.error('--sigma must be positive.')
@@ -284,11 +282,24 @@ def parse_args(argv=None):
 
 def main(argv=None):
     args = parse_args(argv)
-    outputs = polish(args.checkpoint, args.replicas, args.sigma,
-                     args.max_evaluations, args.popsize, args.seed,
-                     args.output_root, args.dry_run, args.skip_existing,
-                     args.skip_r2)
-    print('Dry run: would write results to:' if args.dry_run else 'Polish results:')
+    filters = selection.Filters.from_args(args, fit_modes=args.fit_modes or ('multi',))
+    checkpoints = filters.select_checkpoints(args.results_directory, args.checkpoints)
+    jobs = []
+    for checkpoint in checkpoints:
+        records = [record for record in checkpoint.multi_replica_results
+                   if filters.matches_replica(*selection.record_replica(record))]
+        if records:
+            jobs.append((checkpoint, records))
+    candidates = [(checkpoint, record) for checkpoint, records in jobs for record in records]
+    if not selection.confirm(candidates, args, kind='replica polish',
+                             label=lambda job: f'{job[0].id}  {"/".join(selection.record_replica(job[1]))}'):
+        return
+    outputs = []
+    for checkpoint, records in jobs:
+        outputs.extend(polish(checkpoint.source, [record['replica'] for record in records],
+                              args.sigma, args.max_evaluations, args.popsize, args.seed,
+                              args.output_root, False, args.skip_existing, args.skip_r2))
+    print('Polish results:')
     for output in outputs:
         print('  ' + output)
 

@@ -38,6 +38,7 @@ class Pathway():
         stoich_vector += np.sum(np.stack([system.vector(0, subst, subst['stoichiometry'])
                                          for subst in products], axis = -1), axis = -1)
         self.stoichiometry = stoich_vector
+        self._reactant_indices = np.flatnonzero(stoich_vector < 0)
 
         self.inhibition = system.vector(np.inf)
         for product in products:
@@ -192,19 +193,30 @@ class Pathway():
         return inhib_factor
 
     def compute_v(self, t, S):
-        f_MM = self.kinetics(S)
+        # Reduce over reactants only, so one depleted state does not stop the
+        # reaction at other times. Skip rate calculations for depleted states.
+        missing = np.any(S[self._reactant_indices] <= 0., axis=0)
+        if S.ndim == 1:
+            return 0. if missing else self._compute_available_v(t, S)
+        if not np.any(missing):
+            return self._compute_available_v(t, S)
 
+        rates = np.zeros(missing.shape)
+        available = ~missing
+        if np.any(available):
+            available_times = np.asarray(t)[available] if np.ndim(t) else t
+            rates[available] = self._compute_available_v(available_times, S[:, available])
+        return rates
+
+    def _compute_available_v(self, t, S):
+        f_MM = self.kinetics(S)
         v = float(self.v_max) * f_MM
 
-        f_inhib = None
         if self.use_inhib:
-            f_inhib = self.kinetic_inhibition(S)
-            v *= f_inhib
+            v *= self.kinetic_inhibition(S)
 
-        f_thermo = None
         if float(self.use_thermodynamics) == 1:
-            f_thermo = self.thermodynamics(t, S)
-            v *= f_thermo
+            v *= self.thermodynamics(t, S)
 
         return v
 
@@ -302,6 +314,8 @@ class Hydrolysis(Pathway):
 
 class Fermentation(Pathway):
     def __init__(self, model_parameters):
+        # Song: 1 DOC -> 0.11 H2 + 0.33 CO2 + 0.67 Ac
+        #   => 10 DOC -> 1.1 H2 + 3.3 CO2 + 6.7 Ac
         educts = [Substance(10, 'DOC',
                             Km = model_parameters['Ferm_Km'])]
         products = [Substance(3.5, 'Acetate',

@@ -4,6 +4,7 @@ from pathlib import Path
 
 import numpy as np
 
+import candidate_selection as selection
 from checkpoint_io import load_checkpoint_document, resolve_checkpoint
 from converted_checkpoint import metadata_for_document, replay_spec
 from USER_VARIABLES import CONVERTED_CHECKPOINTS_DIRECTORY
@@ -36,8 +37,9 @@ def parse_args_fit(argv=None):
                         prog='fit_sample',
                         description='Fits a model to replica data.',
                         epilog='')
-    parser.add_argument('sample', type = int)
-    parser.add_argument('validation_replica', type = int)
+    parser.add_argument('sample', type=int, nargs='?')
+    parser.add_argument('validation_replica', type=int, nargs='?')
+    selection.add_arguments(parser, checkpoints=False, fit_modes=('single', 'split'))
     parameter_source = parser.add_mutually_exclusive_group()
     parameter_source.add_argument(
         '--default', action='store_true',
@@ -95,8 +97,16 @@ def parse_args_fit(argv=None):
     
     args = parser.parse_args(argv)
 
-    if not (args.single or args.split):
+    if (args.sample is None) != (args.validation_replica is None):
+        parser.error('Supply both positional SAMPLE and REPLICA, or use candidate filters.')
+    modes = tuple(mode.casefold() for mode in selection.alternatives(args.fit_modes))
+    if set(modes) - {'single', 'split'}:
+        parser.error('--fit-mode accepts single or split.')
+    if modes and (args.single or args.split):
+        parser.error('Use --fit-mode or one of --single and --split.')
+    if not (modes or args.single or args.split):
         parser.error('Specify --single, or use --split for a split fit.')
+    args.fit_modes = tuple(dict.fromkeys(modes)) or ('single' if args.single else 'split',)
     
     t_start, t_end = None, None
     if not args.t is None:

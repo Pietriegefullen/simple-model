@@ -30,26 +30,18 @@ from matplotlib.colors import TwoSlopeNorm
 
 import parameters
 import hashing
+import candidate_selection as selection
+from checkpoint_io import checkpoint_id, resolve_checkpoints
 import data
 import optimizer
 from fit_sample import run
-from model_variants import model_variant_from_id
+from model_variants import model_variant_label
 from USER_VARIABLES import PROJECT_DIRECTORY, RESULTS_DIRECTORY
 # Importing the shared plotting module applies the project's TeX-based
 # Matplotlib configuration when this module is run as a standalone command.
 import plot
 
 LOSS_PATTERN = re.compile(r"loss[-_]\s*([0-9]+(?:\.[0-9]+)?(?:[eE][+-]?\d+)?)")
-# Checkpoint IDs normally terminate the name, while CMA restart minima append
-# ``_restart-###-kind``.  Match the fixed-width ID in either position.
-CHECKPOINT_ID_PATTERN = re.compile(
-    r"(?:^|[_-])cp-([a-z0-9]{4}-[a-z0-9]{4})(?=$|_restart-)", re.IGNORECASE)
-
-
-def checkpoint_id(path):
-    """Extract an ID from a normal or CMA-restart checkpoint filename."""
-    match = CHECKPOINT_ID_PATTERN.search(Path(path).name)
-    return match.group(1) if match else None
 
 
 def checkpoint_index(results_directory):
@@ -59,35 +51,6 @@ def checkpoint_index(results_directory):
         raise ValueError(f"Results directory does not exist: {root}")
     return [(checkpoint_id(path), path) for path in root.rglob("*")
             if path.is_file() and checkpoint_id(path) is not None]
-
-
-def resolve_checkpoints(identifiers, results_directory):
-    """Resolve direct paths or unique (possibly partial) checkpoint IDs."""
-    indexed = checkpoint_index(results_directory)
-    resolved = []
-    for identifier in identifiers:
-        direct_path = Path(identifier)
-        if direct_path.is_file():
-            resolved.append(direct_path)
-            continue
-
-        query = identifier.casefold().removeprefix("cp-")
-        matches = [(checkpoint_id, path) for checkpoint_id, path in indexed
-                   if query in checkpoint_id.casefold()]
-        if not matches:
-            raise ValueError(f"No checkpoint ID matching {identifier!r} in {results_directory}")
-        if len(matches) > 1:
-            suggestions = "\n".join(
-                f"  {checkpoint_id}: {path.relative_to(results_directory)}"
-                for checkpoint_id, path in matches[:12]
-            )
-            remaining = "" if len(matches) <= 12 else f"\n  ... and {len(matches) - 12} more"
-            raise ValueError(
-                f"Checkpoint ID {identifier!r} is ambiguous; use more characters:\n"
-                f"{suggestions}{remaining}"
-            )
-        resolved.append(matches[0][1])
-    return resolved
 
 
 def read_checkpoint(path):
@@ -166,8 +129,9 @@ def variant_from_checkpoint(path):
     run_config = checkpoint.get("run_config")
     if not run_config or "model" not in run_config:
         return None
-    model_id = hashing.build_model_id(run_config["model"])
-    return model_variant_from_id(model_id) or f"unknown ({model_id})"
+    model_config = run_config["model"]
+    return model_variant_label(hashing.build_model_id(model_config),
+                               model_config.get("version"))
 
 
 def r2_from_checkpoint(path):
@@ -429,11 +393,11 @@ def plot_comparison(paths, output, reference_index, sort, show_constant, show_r2
     return rows
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("checkpoint_ids", nargs="+",
+    parser.add_argument("checkpoints", nargs="*",
                         help="unique full or partial IDs from results/ (or direct checkpoint paths)")
-    parser.add_argument("--results-dir", default=RESULTS_DIRECTORY,
+    parser.add_argument("--results-directory", "--results-dir", dest="results_dir", default=RESULTS_DIRECTORY,
                         help="checkpoint search directory (default: USER_VARIABLES.RESULTS_DIRECTORY)")
     parser.add_argument("--output", "-o",
                         help="output figure (default: matching variant_comparisons directory)")
@@ -445,13 +409,16 @@ def main():
                         help="also show parameters identical across the selected checkpoints")
     parser.add_argument("--no-r2", action="store_true",
                         help="skip checkpoint replays and omit the R-squared summary")
-    args = parser.parse_args()
-    if not 0 <= args.reference < len(args.checkpoint_ids):
-        parser.error("--reference must index one of the supplied checkpoint IDs")
-    try:
-        paths = resolve_checkpoints(args.checkpoint_ids, args.results_dir)
-    except ValueError as error:
-        parser.error(str(error))
+    selection.add_arguments(parser)
+    args = parser.parse_args(argv)
+    checkpoints = selection.Filters.from_args(args).select_checkpoints(
+        args.results_dir, args.checkpoints, allow_parameters_only=True)
+    if not selection.confirm(checkpoints, args, kind='checkpoint',
+                             label=selection.checkpoint_label):
+        return
+    if not 0 <= args.reference < len(checkpoints):
+        parser.error("--reference must index one of the selected checkpoints")
+    paths = [Path(checkpoint.source) for checkpoint in checkpoints]
     output = args.output or default_output_path(paths)
     rows = plot_comparison(paths, output, args.reference,
                            args.sort, args.include_constant, show_r2=not args.no_r2)

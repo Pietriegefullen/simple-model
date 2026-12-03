@@ -10,7 +10,7 @@ local solution is combined with the checkpoint's shared solution.
 Examples
 --------
     python faster/sensitivity.py KRQY --quantity CO2 --stat final
-    python faster/sensitivity.py JOINT --replica 1351 5 --scope shared
+    python faster/sensitivity.py JOINT --replica 1351/5 --scope shared
     python faster/sensitivity.py KRQY --quantity CH4 --stat integral \
         --parameters '*_v_max' '*_CUE' --fraction 0.05
 """
@@ -31,12 +31,13 @@ from pathlib import Path
 import matplotlib.pyplot as plt
 import numpy as np
 
+import candidate_selection as selection
 import data
 from model_factory import build_model
 import parameters
 import checkpoint_report
 from checkpoint_io import checkpoint_id, replay_inputs
-from USER_VARIABLES import PROJECT_DIRECTORY
+from USER_VARIABLES import PROJECT_DIRECTORY, RESULTS_DIRECTORY
 
 
 REPLICA_PROVIDED = frozenset({'H2O', 'TOC', 'DOC', 'CO2', 'CH4', 'H2', 'Fe2'})
@@ -319,28 +320,15 @@ def analyse_checkpoint(identifier, args, dataset):
             'status': 'ok'}
 
 
-def batch_jobs(model_ids, fit_modes):
-    """Select retained best checkpoints, expanding joint fits by their replicas."""
-    # Do the small predicate locally rather than calling the report command's
-    # interactive filter, so a long batch selection does not emit one progress
-    # update per checkpoint before any sensitivity work starts.
-    selected = [checkpoint for checkpoint in checkpoint_report.collect_best()
-                if any(model_id in checkpoint.model_id for model_id in model_ids)
-                and checkpoint.fit_mode in fit_modes]
-    if not selected:
-        raise ValueError('No retained best checkpoints match the requested --model-id and --fit-mode.')
+def batch_jobs(checkpoints, filters):
+    """Expand joint checkpoints into the matching saved replica solutions."""
     jobs = []
-    for checkpoint in sorted(selected, key=lambda item: str(item.source)):
-        if checkpoint.fit_mode == 'multi':
-            for record in checkpoint.multi_replica_results:
-                sample = record.get('sample')
-                replica = record.get('replica_number', record.get('replica'))
-                if sample is not None and replica is not None:
-                    jobs.append((checkpoint.source, (str(sample), str(replica))))
+    for checkpoint in checkpoints:
+        if checkpoint.is_multi_replica:
+            jobs.extend((checkpoint.source, pair) for pair in selection.checkpoint_replicas(checkpoint)
+                        if filters.matches_replica(*pair))
         else:
             jobs.append((checkpoint.source, None))
-    if not jobs:
-        raise ValueError('The matching joint checkpoint contains no saved per-replica solutions.')
     return jobs
 
 
@@ -362,14 +350,9 @@ def write_batch_summary(rows, model_ids, fit_modes, target, stat):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('checkpoint', nargs='?',
-                        help='One saved checkpoint path or unique ID. Omit when using --model-id.')
-    parser.add_argument('--model-id', nargs='+',
-                        help='Batch selector: model-ID substring(s); retained best checkpoints are used.')
-    parser.add_argument('--fit-mode', nargs='+', choices=('single', 'split', 'multi'),
-                        help='Batch selector: fit mode(s) to analyse.')
-    parser.add_argument('--replica', nargs=2, metavar=('SAMPLE', 'REPLICA'),
-                        help='Replica to replay; required for one joint multi-replica checkpoint.')
+    parser.add_argument('checkpoints', nargs='*', help='Saved checkpoint paths or IDs.')
+    parser.add_argument('--results-directory', default=RESULTS_DIRECTORY)
+    selection.add_arguments(parser)
     parser.add_argument('--target', '--quantity', dest='target', default='CO2',
                         help=('A logged quantity or + / - / expression of logged quantities, '
                               "e.g. 'CO2 + CH4' or 'CO2 / CH4' (default: CO2)."))
@@ -385,28 +368,32 @@ def main(argv=None):
                         help=('Metric in parameter_influence.png (default: derivative). '
                               'Elasticity is dimensionless and useful for comparing unlike units.'))
     parser.add_argument('--output-dir', type=Path,
-                        help='Override one checkpoint output directory; unavailable in batch mode.')
+                        help='Override the output directory when one job is selected.')
     args = parser.parse_args(argv)
     if not 0 < args.fraction < 1:
         parser.error('--fraction must be greater than zero and less than one.')
-    if args.checkpoint and args.model_id:
-        parser.error('Specify either CHECKPOINT or --model-id, not both.')
-    if not args.checkpoint and not args.model_id:
-        parser.error('Specify CHECKPOINT or --model-id.')
-    if args.model_id and not args.fit_mode:
-        parser.error('--fit-mode is required with --model-id.')
-    if args.model_id and args.replica:
-        parser.error('--replica is selected automatically for each batch checkpoint.')
-    if args.model_id and args.output_dir:
-        parser.error('--output-dir applies to one checkpoint only; omit it in batch mode.')
-
-    dataset = data.get_data_before_day()
-    if args.checkpoint:
-        analyse_checkpoint(args.checkpoint, args, dataset)
+    # Keep the older "CHECKPOINT --replica SAMPLE REPLICA" form.
+    if len(args.checkpoints) == 1 and not args.samples and args.replicas and (
+            len(args.replicas) == 2 and args.replicas[0].isdigit()
+            and len(args.replicas[0]) == 4 and len(args.replicas[1]) == 1):
+        args.replicas = ['/'.join(args.replicas)]
+    filters = selection.Filters.from_args(args)
+    checkpoints = filters.select_checkpoints(args.results_directory, args.checkpoints)
+    if not (args.checkpoints or args.checkpoint_ids):
+        checkpoints = checkpoint_report.choose_best(checkpoints)
+    jobs = batch_jobs(checkpoints, filters)
+    if args.output_dir and len(jobs) > 1:
+        parser.error('--output-dir requires exactly one sensitivity job.')
+    if not selection.confirm(jobs, args, kind='sensitivity',
+                             label=lambda job: f'{Path(job[0]).name}  {job[1] or ""}'):
         return
+    dataset = data.get_data_before_day()
+    if len(jobs) == 1:
+        source, args.replica = jobs[0]
+        return analyse_checkpoint(source, args, dataset)
 
     rows = []
-    for index, (source, replica) in enumerate(batch_jobs(args.model_id, args.fit_mode), start=1):
+    for index, (source, replica) in enumerate(jobs, start=1):
         args.replica = replica
         print(f'[{index}] {source}' + ('' if replica is None else f' ({replica[0]}-{replica[1]})'))
         try:
@@ -417,7 +404,8 @@ def main(argv=None):
                          'output_directory': '', 'baseline_target': '',
                          'status': f'failed: {type(error).__name__}: {error}'})
             print(f'  FAILED: {error}')
-    summary = write_batch_summary(rows, args.model_id, args.fit_mode, args.target, args.stat)
+    summary = write_batch_summary(rows, filters.model_ids or ('selected',),
+                                  filters.fit_modes or ('all',), args.target, args.stat)
     successes = sum(row['status'] == 'ok' for row in rows)
     print(f'Batch finished: {successes}/{len(rows)} analyses succeeded. Summary: {summary}')
 
