@@ -139,17 +139,51 @@ class InspectorFilterTest(unittest.TestCase):
         def run_id(self):
             raise AssertionError('Run ID must not be read for a sample filter.')
 
+        @property
+        def loss_id(self):
+            raise AssertionError('Loss ID must not be read for a sample filter.')
+
     def test_sample_filter_does_not_evaluate_unrequested_ids(self):
         first = self.Checkpoint('1351', loss=.1)
         second = self.Checkpoint('1352', loss=.2)
 
         matched = model_inspector.filter_checkpoints(
             [first, second],
-            {'sample': '1351', 'model_id': '', 'run_id': '',
+            {'sample': '1351', 'model_id': '', 'run_id': '', 'loss_id': '',
              'replica': '', 'fit_mode': '', 'model_version': '',
              'checkpoint_id': ''})
 
         self.assertEqual(matched, [first])
+
+    def test_loss_id_filter_accepts_partial_ids_and_combines_with_sample(self):
+        run_config = {
+            'model': {'version': '0.5.0'},
+            'chosen': {'sample': '1351', 'validation_replica': '4', 'fit_mode': 'single'},
+            'objective': {},
+        }
+        legacy = checkpoint_report.Checkpoint(None, .5, run_config, 'cp-LEGACY')
+        first = checkpoint_report.Checkpoint(
+            None, .2, run_config, 'cp-ONE', filename_metadata={'loss_id': 'loss-ABCD-EFGH'})
+        second = checkpoint_report.Checkpoint(
+            None, .1, run_config, 'cp-TWO',
+            filename_metadata={'loss_id': 'loss-ABCD-EFGH', 'sample': '1352', 'replica': '4'})
+
+        self.assertEqual(model_inspector.filter_checkpoints(
+            [legacy, first, second], {'sample': '1351', 'loss_id': f'efgh | {legacy.loss_id}'}),
+            [legacy, first])
+
+    def test_loss_id_is_visible_in_compact_and_filtered_rows(self):
+        checkpoint = SimpleNamespace(
+            id='cp-ONE', loss=.25, loss_id='loss-ABCD-EFGH',
+            model_id='model-X', run_id='run-Y', replica=('1351', '4'),
+            fit_mode='single', run_config={'model': {'version': '0.5.0'},
+                                           'chosen': {'pathways': []}})
+
+        for options in ({'details': False}, {'hidden': {'loss_id'}}):
+            with self.subTest(options=options):
+                label = model_inspector.checkpoint_label(checkpoint, **options)
+                self.assertIn('loss-ABCD-EFGH', label)
+                self.assertIn('loss 0.25', label)
 
     def test_new_matching_checkpoints_are_shown_before_older_results(self):
         older = self.Checkpoint('1351')
@@ -227,16 +261,65 @@ class InspectorFilterTest(unittest.TestCase):
     def test_saved_replay_is_reused_across_comparison_selections(self):
         inspector = object.__new__(model_inspector.ModelInspector)
         inspector._saved_result_cache = {}
+        inspector._saved_scores = {}
         inspector.dataset = object()
         checkpoint = SimpleNamespace(source='/results/cp-ONE', metadata=None)
-        result = object()
+        objective = Mock(last_loss_breakdown=lambda: (.25, .02),
+                         last_penalty_values=lambda: (.02,), last_R2=lambda: .8,
+                         checkpoint_metadata=lambda: {})
+        result = model_inspector.plot_checkpoint.CheckpointPlot(
+            checkpoint, (None, objective, None))
 
         with patch.object(model_inspector.plot_checkpoint, 'replay_saved_checkpoint',
                           return_value=result) as replay:
             self.assertIs(inspector._saved_result(checkpoint), result)
             self.assertIs(inspector._saved_result(checkpoint), result)
 
-        replay.assert_called_once_with(checkpoint)
+        replay.assert_called_once_with(checkpoint, score_fit=True)
+        self.assertEqual(inspector._saved_scores[checkpoint.source], {
+            'fit_loss': .25, 'penalty_loss': .02, 'penalty_values': [.02], 'fit_r2': .8,
+        })
+
+
+class InspectorScoresTest(unittest.TestCase):
+    def test_displays_saved_total_and_fills_missing_breakdown_from_replay(self):
+        config = {'type': model_inspector.TERMINAL_POOL_PENALTY}
+        document = {
+            'parameters': {}, 'total_loss': .25, 'penalty_loss': .03,
+            'run_config': {'objective': {'penalties': [
+                config, {'type': model_inspector.TERMINAL_POOL_MAX_PENALTY,
+                         'maximum_fraction': .25}]}},
+        }
+        checkpoint = checkpoint_report.checkpoint_from_document('cp-SCORES', document)
+        before = model_inspector.checkpoint_score_text(checkpoint)
+        self.assertIn('Total loss  0.25', before)
+        self.assertIn('Total penalty  0.03', before)
+        self.assertIn('Fit R²  —', before)
+        self.assertIn('1. TOC ≥ 97%  —', before)
+
+        after = model_inspector.checkpoint_score_text(checkpoint, {
+            'penalty_loss': .031, 'penalty_values': [.01, .02], 'fit_r2': .875,
+        })
+        self.assertIn('Total penalty  0.03', after)
+        self.assertIn('1. TOC ≥ 97%  0.01', after)
+        self.assertIn('2. Acetate ≤ 25%  0.02', after)
+        self.assertIn('Fit R²  0.8750', after)
+
+    def test_joint_scores_average_penalties_and_pool_residuals(self):
+        checkpoint = SimpleNamespace(multi_replica_results=[{}, {}])
+        first = Mock(last_loss_breakdown=lambda: (.2, .03),
+                     last_penalty_values=lambda: (.01, .02),
+                     last_weighted_mse=lambda: (1., 2.))
+        second = Mock(last_loss_breakdown=lambda: (.3, .05),
+                      last_penalty_values=lambda: (.02, .03),
+                      last_weighted_mse=lambda: (1., 8.))
+        with patch.object(checkpoint_report, 'multi_replica_model_run',
+                          side_effect=[(None, (None, first, None)),
+                                       (None, (None, second, None))]):
+            scores = checkpoint_report.replay_joint_scores(checkpoint, object())
+        self.assertAlmostEqual(scores['penalty_loss'], .04)
+        self.assertEqual(scores['penalty_values'], (.015, .025))
+        self.assertAlmostEqual(scores['fit_r2'], .8)
 
 
 class ReloadScopeTest(unittest.TestCase):
@@ -452,7 +535,7 @@ class DirectCheckpointTest(unittest.TestCase):
 
     def test_checkpoint_details_include_selected_checkpoint_provenance(self):
         checkpoint = SimpleNamespace(
-            id='cp-ABCD', loss=.25,
+            id='cp-ABCD', loss=.25, loss_id='loss-ABCD-EFGH',
             run_config={'model': {'version': '0.4'}}, model_id='model-XYZ',
             run_id='run-123', replica=('1351', '4'), fit_mode='single',
             source='/results/checkpoint')
@@ -460,6 +543,7 @@ class DirectCheckpointTest(unittest.TestCase):
         details = model_inspector.checkpoint_details(checkpoint)
 
         self.assertIn('Checkpoint ID: cp-ABCD', details)
+        self.assertIn('Loss ID: loss-ABCD-EFGH', details)
         self.assertIn('Model ID: model-XYZ', details)
         self.assertIn('Source: /results/checkpoint', details)
 

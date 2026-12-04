@@ -72,6 +72,34 @@ class SetAllConstant(Callback):
         for var in self.objective.model().parameters().variables():
             var.constant(var.value)
 
+def evaluation_metadata(objective):
+    """Capture metadata while the objective still holds this evaluation."""
+    metadata = {}
+    breakdown = getattr(objective, 'last_loss_breakdown', None)
+    if callable(breakdown):
+        fit_loss, penalty_loss = breakdown()
+        metadata.update(fit_loss=fit_loss, penalty_loss=penalty_loss)
+        r2 = getattr(objective, 'last_R2', lambda: None)()
+        if r2 is not None and np.isfinite(r2):
+            metadata['fit_r2'] = float(r2)
+    penalty_values = getattr(objective, 'last_penalty_values', lambda: None)()
+    if penalty_values:
+        metadata['penalty_values'] = [float(value) for value in penalty_values]
+    extra_metadata = getattr(objective, 'checkpoint_metadata', None)
+    if callable(extra_metadata):
+        metadata.update(extra_metadata())
+    return metadata
+
+
+def format_loss_breakdown(objective):
+    if not getattr(objective, 'has_penalties', lambda: False)():
+        return ''
+    fit_loss, penalty_loss = objective.last_loss_breakdown()
+    if fit_loss is None:
+        return 'penalty n/a, '
+    return f'penalty {penalty_loss:8.3g}, '
+
+
 class PrintCallback(Callback):
     def __init__(self, run_config, initial_best_loss = None,
                  initial_best_r2 = None, header = None, footer = None, carriage_return = True,
@@ -106,13 +134,18 @@ class PrintCallback(Callback):
         header = '' if self.header is None else self.header + ' '
         cret = '\r' if self.carriage_return else ''
         footer = '' if self.footer is None else (' ' + self.footer)
+        breakdown_text = format_loss_breakdown(self.objective)
+        loss_label = 'total loss' if breakdown_text else 'loss value'
+        best_label = 'best total loss' if breakdown_text else 'best loss'
         penalty_text = ''
         if self.show_penalty_count:
             penalty_count = getattr(self.objective, 'penalty_count', lambda: 0)()
-            penalty_text = f', penalties {penalty_count}/{cnt}'
+            count_label = 'invalid evaluations' if breakdown_text else 'penalties'
+            penalty_text = f', {count_label} {penalty_count}/{cnt}'
         print(f'{cret}{header}generation {generation_text}: call {cnt:6d}: '
-              f'loss value {loss_value:8.3g}, '
-              f'best loss: {best_loss:8.3g}, best R2 = {r2_text}'
+              f'{loss_label} {loss_value:8.3g}, '
+              f'{breakdown_text}'
+              f'{best_label}: {best_loss:8.3g}, best R2 = {r2_text}'
               + penalty_text + footer, end = '')
 
 
@@ -491,7 +524,7 @@ class CheckpointCallback(Callback):
                 and self._existing_best_loss < self._current_run_best_loss)
 
     def save_cma_restart_minimum(self, variables, transformed_values, loss,
-                                 restart, restart_kind):
+                                 restart, restart_kind, evaluation=None):
         """Persist one CMA-ES restart minimum without affecting global ranking.
 
         Ordinary checkpoints retain only the best objective value across a
@@ -510,9 +543,8 @@ class CheckpointCallback(Callback):
             'run_config': self.run_config,
             'cma_restart': {'index': int(restart), 'kind': restart_kind},
         }
-        metadata = getattr(self.objective, 'checkpoint_metadata', None)
-        if callable(metadata):
-            checkpoint_data.update(metadata())
+        if evaluation is not None:
+            checkpoint_data.update(evaluation)
         checkpoint_data = hashing.normalize_checkpoint_config(checkpoint_data)
 
         cp_id = hashing.build_checkpoint_id(checkpoint_data)
@@ -560,13 +592,7 @@ class CheckpointCallback(Callback):
                                 'total_loss': last_loss,
                                 'run_config': self.run_config,
                                }
-            # Some compound objectives have useful per-evaluation state that
-            # is not represented by a single model's parameter collection.
-            # Let those objectives persist that state without making ordinary
-            # single-model checkpoints any larger or changing their format.
-            metadata = getattr(self.objective, 'checkpoint_metadata', None)
-            if callable(metadata):
-                checkpoint_data.update(metadata())
+            checkpoint_data.update(evaluation_metadata(self.objective))
             checkpoint_data = hashing.normalize_checkpoint_config(checkpoint_data)
             cp_id = hashing.build_checkpoint_id(checkpoint_data)
             last_loss = checkpoint_data['total_loss']

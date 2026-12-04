@@ -280,6 +280,22 @@ class ComparisonQuantityTest(unittest.TestCase):
 
         self.assertEqual(names[:2], ['fit_CO2', 'fit_CH4'])
 
+    def test_dissolved_gases_are_selectable_and_render_with_chemical_titles(self):
+        formulas = {'CO2': 'CO_2', 'CH4': 'CH_4', 'H2': 'H_2'}
+        run_log = {f'{gas}_dissolved': ([0, 1], [.1, .2]) for gas in formulas}
+        result = plot_checkpoint.CheckpointPlot(
+            Checkpoint('ONE'), (None, None, run_log))
+
+        names = plot_checkpoint.comparison_plot_names([result], split_fit=True)
+        for gas, formula in formulas.items():
+            name = f'{gas}_dissolved'
+            self.assertIn(name, names)
+            figure, _ = plot_checkpoint.comparison_figure([result], None, name)
+            axis = figure.axes[0]
+            self.assertEqual(axis.get_title(),
+                             rf'$\mathrm{{dissolved}}\ \mathrm{{{formula}}}$')
+            self.assertEqual(list(axis.lines[0].get_ydata()), [.1, .2])
+
     def test_all_pathway_gibbs_plot_shares_an_axis_across_checkpoints(self):
         first = plot_checkpoint.CheckpointPlot(
             Checkpoint('ONE'), (None, None, {

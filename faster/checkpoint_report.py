@@ -37,6 +37,7 @@ GIBBS_Y_LIMITS = (-1000., 500.)
 # system pools are grouped with the pathway diagnostics below, rather than
 # duplicating the gases or a microbe pool in a separate group.
 MODELLED_GAS_POOLS = ('CO2', 'CH4')
+DISSOLVED_GAS_POOLS = (*MODELLED_GAS_POOLS, 'H2')
 POOL_PLOT_ORDER = (*MODELLED_GAS_POOLS,
                    'TOC', 'DOC', 'Acetate', 'Fe3', 'H2', 'H2O', 'Fe2')
 PATHWAY_PLOT_ORDER = (
@@ -65,6 +66,14 @@ def plot_enabled(name, pathway=None):
     """Whether one standard plot family is enabled for an optional pathway."""
     return (PLOT_FLAGS.get(name, False) and
             (pathway is None or PATHWAY_PLOT_FLAGS.get(pathway, True)))
+
+
+def quantity_plot_enabled(name, pathway=None):
+    gas_plot = (name in MODELLED_GAS_POOLS or
+                (name.endswith('_dissolved') and
+                 name.removesuffix('_dissolved') in DISSOLVED_GAS_POOLS))
+    return (plot_enabled('quantities', pathway) and
+            (not gas_plot or plot_enabled('gas_pools')))
 
 
 def enabled_pathways():
@@ -223,6 +232,11 @@ class CheckpointLoadFailure:
     filename_metadata: dict
 
 
+def saved_score_metadata(contents):
+    return {key: contents[key] for key in ('fit_loss', 'penalty_loss', 'penalty_values', 'fit_r2')
+            if key in contents}
+
+
 def read_checkpoint(path, *, legacy_restart=False, identifier=None):
     """Read one annotated checkpoint into the shared catalogue representation."""
     from checkpoint_io import load_checkpoint_document
@@ -242,6 +256,7 @@ def checkpoint_from_document(path, contents, *, legacy_restart=False, identifier
                 'cma_restart': contents.get('cma_restart'),
                 'unit_conversion': contents.get('unit_conversion'),
                 'converted_checkpoint': contents.get('converted_checkpoint')}
+    metadata.update(saved_score_metadata(contents))
     if legacy_restart:
         identifier = hashing.build_checkpoint_id(contents)
     filename_metadata = checkpoint_filename_metadata(path)
@@ -485,26 +500,33 @@ def litre_pool_values(run_log, pool, values):
     return values
 
 
-def dissolved_h2_series(pathway_model, run_log):
-    """Return the dissolved-H2 series evaluated on the total-H2 time grid.
+def dissolved_gas_series(pathway_model, run_log, pool):
+    """Return a dissolved gas concentration in µmol/L."""
+    keys = _run_log_keys(run_log)
+    # Version 0.3 uses µmol/gdw internally and does not record a display
+    # reference. Later versions log dissolved pools in native µmol/L even
+    # when the total pools are requested in µmol/gdw.
+    native_gdw = not hasattr(run_log, '_reference')
+    dissolved_name = f'{pool}_dissolved'
+    if dissolved_name in keys:
+        time, values = run_log[dissolved_name]
+        return time, litre_pool_values(run_log, pool, values) if native_gdw else values
 
-    The system-state log stores gas pools as totals.  The pathway model uses
-    ``compute_dissolved`` internally to partition them between the gas and
-    water phases, so use that same calculation for the diagnostic instead of
-    duplicating its Henry-law implementation here.
-    """
+    # Lean predictions log only total pools. Use the same partitioning as
+    # the model, with the water pool evaluated on this gas's time grid.
     if pathway_model is None or not hasattr(pathway_model, 'compute_dissolved'):
         return None
-    keys = _run_log_keys(run_log)
-    if not {'H2', 'H2O'} <= keys:
+    if not {pool, 'H2O'} <= keys:
         return None
 
-    time, total_h2 = run_log['H2']
+    time, total = run_log[pool]
     water_time, water = run_log['H2O']
     time = np.asarray(time, dtype=float)
-    total_h2 = litre_pool_values(run_log, 'H2', total_h2)
     water_time = np.asarray(water_time, dtype=float)
-    water = litre_pool_values(run_log, 'H2O', water)
+    water = np.asarray(water, dtype=float)
+    if not native_gdw:
+        total = litre_pool_values(run_log, pool, total)
+        water = litre_pool_values(run_log, 'H2O', water)
     valid_water = np.isfinite(water_time) & np.isfinite(water)
     if not np.any(valid_water):
         return None
@@ -516,18 +538,13 @@ def dissolved_h2_series(pathway_model, run_log):
     water_time, unique_indices = np.unique(water_time, return_index=True)
     water = water[unique_indices]
 
-    # Only H2 and H2O affect H2's dissolved fraction.  Supplying the full
-    # state vector keeps this calculation identical to the model's own use.
+    pool_index = system.index(pool)
     states = np.zeros((len(system.SYSTEM), len(time)))
-    states[system.index('H2')] = total_h2
+    states[pool_index] = total
     states[system.index('H2O')] = np.interp(time, water_time, water)
-    # ``compute_dissolved`` accepts one state vector at a time: its Henry-law
-    # constants are one value per pool rather than per time point.
-    dissolved_states = np.column_stack([
-        pathway_model.compute_dissolved(state) for state in states.T
-    ])
-    dissolved_h2 = dissolved_states[system.index('H2')]
-    return time, dissolved_h2
+    values = np.fromiter((pathway_model.compute_dissolved(state)[pool_index]
+                          for state in states.T), dtype=float, count=len(time))
+    return time, litre_pool_values(run_log, pool, values) if native_gdw else values
 
 
 def pathway_plot_quantities(run_log, include_pathway=False, pathway_model=None):
@@ -551,10 +568,10 @@ def pathway_plot_quantities(run_log, include_pathway=False, pathway_model=None):
     for pool in POOL_PLOT_ORDER:
         if pool in keys:
             yield emitted_quantity(pool, *run_log[pool])
-            if pool == 'H2':
-                dissolved_h2 = dissolved_h2_series(pathway_model, run_log)
-                if dissolved_h2 is not None:
-                    yield emitted_quantity('H2_dissolved', *dissolved_h2)
+        if pool in DISSOLVED_GAS_POOLS:
+            dissolved = dissolved_gas_series(pathway_model, run_log, pool)
+            if dissolved is not None:
+                yield emitted_quantity(f'{pool}_dissolved', *dissolved)
 
     for pathway in PATHWAY_PLOT_ORDER:
         prefix = f'{pathway}_'
@@ -694,8 +711,9 @@ def quantity_title(name, capacity_pathway=None, pathway=None):
     if name in MICROBIAL_POOLS:
         display_name = pathway_display_name(pathway or _microbe_pathway(name))
         return rf'$\mathrm{{biomass}}\ \mathrm{{{display_name}}}$'
-    if name == 'H2_dissolved':
-        return r'$\mathrm{dissolved\ H_2}$'
+    if name.endswith('_dissolved'):
+        gas = name.removesuffix('_dissolved')
+        return rf'$\mathrm{{dissolved}}\ {plot.chemical_formula(gas)}$'
     if name.endswith('_MM'):
         pathway = name.removesuffix('_MM')
         display_name = pathway_display_name(pathway)
@@ -1674,9 +1692,7 @@ def _save_diagnostic_plots(checkpoint, model_run, directory, target, suptitle,
             pathway_plot_quantities(
                 run_log, include_pathway=True, pathway_model=pathway_model),
             start=1):
-        if not plot_enabled('quantities', pathway_context):
-            continue
-        if quantity in MODELLED_GAS_POOLS and not plot_enabled('gas_pools'):
+        if not quantity_plot_enabled(quantity, pathway_context):
             continue
         pathway = (pathway_context if quantity.startswith('M_')
                    else quantity[:-2] if quantity.endswith('_v') else None)
@@ -1811,6 +1827,32 @@ def multi_replica_model_run(checkpoint, record, dataset):
         pathway_model, [replica], checkpoint.run_config['objective'])
     objective._call(pathway_model.parameters(), transformed=False)
     return replica, (pathway_model, objective, pathway_model.system_state_log)
+
+
+def replay_joint_scores(checkpoint, dataset):
+    """Rebuild missing scores using saved local solutions and fit aggregation."""
+    records = checkpoint.multi_replica_results
+    objectives = []
+    for record in records:
+        if not record.get('failed'):
+            _, (_, objective, _) = multi_replica_model_run(checkpoint, record, dataset)
+            objectives.append(objective)
+    if not objectives:
+        return {}
+
+    scores = {}
+    losses = [objective.last_loss_breakdown() for objective in objectives]
+    if all(fit is not None for fit, _ in losses):
+        scores['fit_loss'], scores['penalty_loss'] = np.mean(losses, axis=0)
+    values = [objective.last_penalty_values() for objective in objectives]
+    if all(value is not None for value in values):
+        scores['penalty_values'] = tuple(np.mean(values, axis=0))
+    mse = [objective.last_weighted_mse() for objective in objectives]
+    if len(objectives) == len(records) and all(residual is not None for residual, _ in mse):
+        residual, variance = np.sum(mse, axis=0)
+        if variance > 0.:
+            scores['fit_r2'] = 1. - residual / variance
+    return scores
 
 
 def plot_multi_checkpoint(checkpoint, dataset, *, output_root=None, overwrite=True):

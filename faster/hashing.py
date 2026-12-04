@@ -189,10 +189,22 @@ MODEL_CONFIG_SCHEMA = {
     },
 }
 
+DEFAULT_TOC_MINIMUM_FRACTION = 0.97
+TERMINAL_POOL_PENALTY = 'terminal_pool_fraction_min_v1'
+TERMINAL_POOL_MAX_PENALTY = 'terminal_pool_fraction_max_v1'
+
 OBJECTIVE_CONFIG_SCHEMA = {
     'loss_weight': {'*': as_float},
     'reduction': {'*': str},
     'transform': {'*': [str]},
+    'penalties': [{
+        'type': str,
+        'pool': str,
+        'time': str,
+        'minimum_fraction': as_float,
+        'maximum_fraction': as_float,
+        'weight': as_float,
+    }],
 }
 
 CHOSEN_CONFIG_SCHEMA = {
@@ -240,6 +252,10 @@ RUN_CONFIG_SCHEMA = {
 
 CHECKPOINT_CONFIG_SCHEMA = {
     'parameters': {'*': as_thermodynamics_override},
+    'fit_loss': as_float,
+    'penalty_loss': as_float,
+    'penalty_values': [as_float],
+    'fit_r2': as_float,
     'total_loss': as_float,
     'run_config': RUN_CONFIG_SCHEMA,
 }
@@ -370,11 +386,34 @@ def normalize_model_config(config):
     return cast_config(cp, MODEL_CONFIG_SCHEMA, strict=True)
 
 
+def normalize_objective_config(config):
+    """Canonicalize optional penalties without changing legacy loss IDs."""
+    objective = cast_config(config, OBJECTIVE_CONFIG_SCHEMA)
+    if not objective.get('penalties'):
+        objective.pop('penalties', None)
+    else:
+        for penalty in objective['penalties']:
+            if not isinstance(penalty, dict):
+                raise ValueError('Each objective penalty must be a mapping.')
+            if penalty.get('type') == TERMINAL_POOL_PENALTY:
+                penalty.setdefault('pool', 'TOC')
+                penalty.setdefault('time', 'incubation_end')
+                penalty.setdefault('minimum_fraction', DEFAULT_TOC_MINIMUM_FRACTION)
+                penalty.setdefault('weight', 1.)
+            elif penalty.get('type') == TERMINAL_POOL_MAX_PENALTY:
+                penalty.setdefault('pool', 'Acetate')
+                penalty.setdefault('time', 'incubation_end')
+                penalty.setdefault('weight', 1.)
+    return objective
+
+
 def normalize_run_config(config):
     """Return the canonical stored form of a run configuration."""
     cp = cast_config(config, RUN_CONFIG_SCHEMA)
     if isinstance(cp.get('model'), dict):
         cp['model'] = normalize_model_config(cp['model'])
+    if isinstance(cp.get('objective'), dict):
+        cp['objective'] = normalize_objective_config(cp['objective'])
     return cp
 
 
@@ -390,7 +429,7 @@ def build_model_id(config):
     return 'model-' + build_id(normalize_model_config(config), 4, 2)
 
 def build_loss_id(config):
-    return 'loss-' + build_id(config, 4, 2, OBJECTIVE_CONFIG_SCHEMA)
+    return 'loss-' + build_id(normalize_objective_config(config), 4, 2)
 
 def build_checkpoint_id(config):
     return 'cp-' + build_id(normalize_checkpoint_config(config), 4, 2)

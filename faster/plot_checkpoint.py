@@ -184,11 +184,11 @@ def load_checkpoints(identifiers, results_directory=RESULTS_DIRECTORY):
     return [load_checkpoint(identifier, results_directory) for identifier in identifiers]
 
 
-def replay_saved_checkpoint(checkpoint) -> CheckpointPlot:
+def replay_saved_checkpoint(checkpoint, *, score_fit=False) -> CheckpointPlot:
     """Evaluate one checkpoint already selected from the checkpoint catalogue."""
     return CheckpointPlot(checkpoint, run(
         copy.deepcopy(checkpoint.run_config), copy.deepcopy(checkpoint.parameters),
-        log_prediction=True))
+        log_prediction=True, score_fit=score_fit))
 
 
 def _expanded_overrides(checkpoint, specification: ComparisonSpec) -> dict[str, Any]:
@@ -360,9 +360,7 @@ def _comparison_quantities(results: list[CheckpointPlot], only=None):
         vmax = report.pathway_v_max_values(run_log)
         for name, time, values, pathway in report.pathway_plot_quantities(
                 run_log, include_pathway=True, pathway_model=pathway_model):
-            if not report.plot_enabled('quantities', pathway):
-                continue
-            if name in report.MODELLED_GAS_POOLS and not report.plot_enabled('gas_pools'):
+            if not report.quantity_plot_enabled(name, pathway):
                 continue
             capacity = (pathway if name.startswith('M_') and pathway is not None
                         and report.pathway_uses_capacity_parameter(
@@ -655,10 +653,7 @@ def comparison_plot_names(results: list[CheckpointPlot], *, split_fit=False) -> 
         pathway_model, _, run_log = result.model_run
         for quantity, _, _, pathway in report.pathway_plot_quantities(
                 run_log, include_pathway=True, pathway_model=pathway_model):
-            if not report.plot_enabled('quantities', pathway):
-                continue
-            if (quantity in report.MODELLED_GAS_POOLS and
-                    not report.plot_enabled('gas_pools')):
+            if not report.quantity_plot_enabled(quantity, pathway):
                 continue
             capacity = (pathway if quantity.startswith('M_') and pathway is not None
                         and report.pathway_uses_capacity_parameter(run_log, pathway)

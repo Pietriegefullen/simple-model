@@ -382,26 +382,30 @@ class PathwayQuantityPlotTest(unittest.TestCase):
         self.assertIn('microbial biomass', ylabel)
         self.assertIn('mumathrm{mol}/mathrm{L}', ylabel)
 
-    def test_dissolved_h2_follows_total_h2_in_pool_plot_order(self):
+    def test_dissolved_gases_follow_total_pools_in_plot_order(self):
+        fractions = {'CO2': .5, 'CH4': .125, 'H2': .25}
+
         class PathwayModel:
             def compute_dissolved(self, states):
                 assert states.ndim == 1
                 dissolved = states.copy()
-                dissolved[system.index('H2')] *= .25
+                for gas, fraction in fractions.items():
+                    dissolved[system.index(gas)] *= fraction
                 return dissolved
 
         run_log = {
-            'H2': ([0, 1], [4., 8.]),
+            **{gas: ([0, 1], [4., 8.]) for gas in fractions},
             'H2O': ([0, 1], [10., 10.]),
         }
 
         quantities = list(plot_best.pathway_plot_quantities(
             run_log, pathway_model=PathwayModel()))
         self.assertEqual([quantity[0] for quantity in quantities],
-                         ['H2', 'H2_dissolved', 'H2O'])
-        dissolved_h2 = quantities[1]
-        np.testing.assert_allclose(dissolved_h2[1], [0, 1])
-        self.assertEqual(dissolved_h2[2].tolist(), [1., 2.])
+                         ['CO2', 'CO2_dissolved', 'CH4', 'CH4_dissolved',
+                          'H2', 'H2_dissolved', 'H2O'])
+        for (_, time, values), fraction in zip(quantities[1::2], fractions.values()):
+            np.testing.assert_allclose(time, [0, 1])
+            np.testing.assert_allclose(values, [4. * fraction, 8. * fraction])
 
     def test_pool_quantities_convert_each_replica_from_gdw_to_litres(self):
         class RunLog(dict):
@@ -427,11 +431,18 @@ class PathwayQuantityPlotTest(unittest.TestCase):
         np.testing.assert_allclose(quantities['TOC'], [100., 200.])
         np.testing.assert_allclose(quantities['M_Hydro'], [100., 200.])
 
-    def test_dissolved_h2_has_a_clear_plot_title(self):
-        _, axis = plot_best.plot_quantity(
-            'H2_dissolved', [0, 1], [.1, .2], None, suptitle='test')
+    def test_logged_dissolved_values_use_the_model_versions_native_reference(self):
+        class RunLog(dict):
+            pass
 
-        self.assertEqual(axis.get_title(), r'$\mathrm{dissolved\ H_2}$')
+        run_log = RunLog({'CO2_dissolved': ([0, 1], [2., 4.])})
+        run_log.replica = mock.Mock(water_content=200., dry_weight=10.)
+        _, legacy_values = plot_best.dissolved_gas_series(None, run_log, 'CO2')
+        np.testing.assert_allclose(legacy_values, [100., 200.])
+
+        run_log._reference = 'gdw'
+        _, modern_values = plot_best.dissolved_gas_series(None, run_log, 'CO2')
+        np.testing.assert_allclose(modern_values, [2., 4.])
 
     def test_mm_plot_uses_pathway_name_and_dimensionless_factor_label(self):
         checkpoint = mock.Mock()

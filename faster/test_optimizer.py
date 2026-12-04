@@ -118,7 +118,8 @@ class OneGenerationCMA:
     def __init__(self, mean, sigma0, options):
         self.mean = np.asarray(mean).copy()
         self.sigma0 = sigma0
-        self.options = options
+        self.sigma = sigma0
+        self.opts = {'seed': 123, **options}
         self.popsize = options['popsize']
         self._stopped = False
         type(self).instances.append(self)
@@ -384,7 +385,7 @@ class CMAEvolutionStrategyTest(unittest.TestCase):
         with mock.patch.object(optimizer.cma, 'CMAEvolutionStrategy', OneGenerationCMA):
             algorithm._minimize(SamplingObjective(), None)
 
-        self.assertEqual(OneGenerationCMA.instances[0].options['tolfun'], 0.0125)
+        self.assertEqual(OneGenerationCMA.instances[0].opts['tolfun'], 0.0125)
 
     def test_respects_budget_and_leaves_objective_at_best_candidate(self):
         objective = SamplingObjective()
@@ -413,12 +414,14 @@ class CMAEvolutionStrategyTest(unittest.TestCase):
     def test_reports_an_evaluation_budget_stop(self):
         objective = SamplingObjective()
         algorithm = optimizer.CMAEvolutionStrategy()
-        algorithm.configure({'seed': 2, 'popsize': 8, 'max_evaluations': 3})
+        algorithm.configure({'seed': 2, 'max_evaluations': 3})
 
         output = io.StringIO()
         with redirect_stdout(output):
             algorithm._minimize(objective, None)
 
+        self.assertIn('dimension=2, popsize=6, sigma0=0.3, sigma=0.3, seed=2',
+                      output.getvalue())
         self.assertIn('Optimisation stopped: reached the evaluation limit (3)',
                       output.getvalue())
 

@@ -3,7 +3,7 @@
 Each outer optimiser candidate fixes the requested shared
 parameters.  It then creates one model per selected replica and fits every
 remaining (local) parameter independently with an inner differential
-evolution or CMA-ES search.  The outer loss is the sum of those inner best losses.
+evolution or CMA-ES search. The outer loss is the mean of the successful inner losses.
 
 The script deliberately evaluates outer candidates serially.  This is needed
 to retain the local best parameter vectors that belong to an outer candidate;
@@ -40,13 +40,16 @@ RESET_STYLE = '\033[0m'
 
 
 
-def objective_config():
+def objective_config(penalties=()):
     """Return the objective definition used by ``fit_sample.py``."""
-    return {
+    config = {
         'loss_weight': {'CO2': 1.0, 'CH4': 1.0},
         'reduction': {'CO2': 'mse', 'CH4': 'mse'},
         'transform': {'CO2': ['normalize'], 'CH4': ['log', 'normalize']},
     }
+    if penalties:
+        config['penalties'] = penalties
+    return hashing.normalize_objective_config(config)
 
 
 def copy_parameters(source):
@@ -266,9 +269,10 @@ def _checkpoint_matches_model(run_config, model_id):
         return False
 
 
-def single_replica_checkpoint_candidates(model_id, source_directory=None):
+def single_replica_checkpoint_candidates(model_id, source_directory=None, *, loss_id=None):
     """Return compatible checkpoints produced by ``fit_sample --single``."""
-    candidates = parameters.get_candidates({}, source_directory=source_directory)
+    criteria = {} if loss_id is None else {'loss_id': loss_id}
+    candidates = parameters.get_candidates(criteria, source_directory=source_directory)
     selected = []
     for candidate in candidates:
         _, _, run_config, _ = candidate
@@ -357,22 +361,23 @@ def shared_bounds_from_checkpoints(shared_names, pathways=PATHWAYS,
     return shared, qualifying
 
 
-def _local_candidates(replica, model_id, count, source_directory=None):
-    candidates = single_replica_checkpoint_candidates(model_id, source_directory)
+def _local_candidates(replica, model_id, count, source_directory=None, *, loss_id=None):
+    candidates = single_replica_checkpoint_candidates(model_id, source_directory, loss_id=loss_id)
     matching = [candidate for candidate in candidates if (
         str(candidate[2]['chosen'].get('sample')) == str(replica.sample.sample_name)
         and str(candidate[2]['chosen'].get('validation_replica')) == str(replica.replica_number))]
     matching.sort(key=lambda candidate: candidate[1])
     selected = matching[:count]
     if len(selected) < count:
+        loss_description = '' if loss_id is None else f' for {loss_id}'
         raise ValueError(
             f'Replica {replica_identifier(replica)} has only {len(selected)} compatible '
-            f'single-replica checkpoints; --local-best {count} was requested.')
+            f'single-replica checkpoints{loss_description}; --local-best {count} was requested.')
     return selected
 
 
 def local_initial_parameters(replica, template, shared_names, fixed_parameters,
-                             model_id, best_count=None, source_directory=None):
+                             model_id, best_count=None, source_directory=None, *, loss_id=None):
     """Build the per-replica inner search space."""
     local = copy_parameters(template)
     for name, value in fixed_parameters.items():
@@ -385,7 +390,7 @@ def local_initial_parameters(replica, template, shared_names, fixed_parameters,
     if best_count is None:
         return local
 
-    candidates = _local_candidates(replica, model_id, best_count, source_directory)
+    candidates = _local_candidates(replica, model_id, best_count, source_directory, loss_id=loss_id)
     local_names = [parameter.name for parameter in local.variables()]
     for name in local_names:
         values = [candidate[0][name].value for candidate in candidates
@@ -406,12 +411,12 @@ def local_initial_parameters(replica, template, shared_names, fixed_parameters,
 
 
 def prepare_local_parameters(replicas, template, shared_names, fixed_parameters,
-                             model_id, best_count=None, source_directory=None):
+                             model_id, best_count=None, source_directory=None, *, loss_id=None):
     """Create and validate each replica's local search space once."""
     return {
         replica_identifier(replica): local_initial_parameters(
             replica, template, shared_names, fixed_parameters, model_id,
-            best_count, source_directory)
+            best_count, source_directory, loss_id=loss_id)
         for replica in replicas
     }
 
@@ -524,8 +529,17 @@ def print_setup_summary(replicas, pathways, omitted_pathways, shared_names,
     print('  Per replica r:')
     print('    L_r = MSE(normalize(CO2_model), normalize(CO2_data))')
     print('        + MSE(normalize(log(CH4_model)), normalize(log(CH4_data)))')
+    for penalty in objective.get('penalties', ()):
+        weight, pool = penalty['weight'], penalty['pool']
+        if penalty['type'] == hashing.TERMINAL_POOL_MAX_PENALTY:
+            percentage = 100 * penalty['maximum_fraction']
+            print(f'        + {weight:g} × squared normalized excess of final {pool}'
+                  f' above {percentage:g}% of initial')
+        else:
+            print(f'        + {weight:g} × max(0, '
+                  f'{penalty["minimum_fraction"]:g} − final {pool} fraction)²')
     print('  Inner optimization: θ_local,r*(g) = argmin_θ_local,r L_r(g, θ_local,r)')
-    print('  Outer optimization: L(g) = Σ_r L_r(g, θ_local,r*(g))')
+    print('  Outer optimization: L(g) = Σ_r L_r(g, θ_local,r*(g)) / number of successful inner fits')
     print('  Global parameters g are constant during every inner fit; each replica')
     print('  has its own model instance and independent local parameter vector.')
     print()
@@ -563,7 +577,9 @@ class StopWhenLocalR2Reached(checkpoint.Callback):
     def __call__(self):
         r2_value = self.objective.last_R2()
         if (r2_value is not None and np.isfinite(r2_value)
-                and r2_value >= self.threshold):
+                and r2_value >= self.threshold
+                and (not getattr(self.objective, 'has_penalties', lambda: False)()
+                     or self.objective.last_loss_breakdown()[1] == 0.)):
             raise LocalR2ThresholdReached()
 
 
@@ -614,7 +630,7 @@ class SharedReplicaObjective(optimizer.Addable):
         self.fixed_parameters = dict(fixed_parameters)
         self.pathways = list(pathways)
         self.normalized_parameters = normalized_parameters
-        self.objective_config = objective
+        self.objective_config = hashing.normalize_objective_config(objective)
         self.local_algorithm = dict(local_algorithm)
         self.local_algorithm_name = local_algorithm_name
         self.local_best = local_best
@@ -628,6 +644,8 @@ class SharedReplicaObjective(optimizer.Addable):
                                          only_structure=True))
         self._last_results = []
         self._last_weighted_mse = (None, None)
+        self._last_loss_breakdown = (None, None)
+        self._last_penalty_values = None
         self._aborted_by_loss_guard = False
         self.prepared_local_parameters = prepared_local_parameters
         self.local_r2_threshold = local_r2_threshold
@@ -705,8 +723,12 @@ class SharedReplicaObjective(optimizer.Addable):
         shared = self.model().parameters()
         self.set_parameters(shared.variables(), values, transformed=transformed)
 
+        self._last_loss_breakdown = (None, None)
+        self._last_penalty_values = None
         results = []
         loss_contributions = []
+        loss_breakdowns = []
+        penalty_values = []
         failed_inner_runs = 0
         residual_total = 0.0
         variance_total = 0.0
@@ -718,7 +740,8 @@ class SharedReplicaObjective(optimizer.Addable):
             if self.prepared_local_parameters is None:
                 local_parameters = local_initial_parameters(
                     replica, self.local_template, self.shared_names, self.fixed_parameters,
-                    self.model_id, self.local_best, self.checkpoint_source)
+                    self.model_id, self.local_best, self.checkpoint_source,
+                    loss_id=hashing.build_loss_id(self.objective_config))
             else:
                 local_parameters = copy_parameters(
                     self.prepared_local_parameters[replica_identifier(replica)])
@@ -856,12 +879,16 @@ class SharedReplicaObjective(optimizer.Addable):
                 best_loss = optimizer.INVALID_OBJECTIVE_PENALTY
                 local_r2 = None
                 mse_residual, mse_total = None, None
+                fit_loss, penalty_loss = None, None
+                local_penalties = None
             else:
                 checkpoint_path, checkpoint_data = stored_inner
                 best_parameters = parameters.ModelParameters(checkpoint_data['parameters'])
                 best_loss = local_objective._call(best_parameters, transformed=False)
                 local_r2 = local_objective.last_R2()
                 mse_residual, mse_total = local_objective.last_weighted_mse()
+                fit_loss, penalty_loss = local_objective.last_loss_breakdown()
+                local_penalties = local_objective.last_penalty_values()
             failed_inner = is_failed_inner_loss(best_loss)
             if failed_inner:
                 failed_inner_runs += 1
@@ -879,11 +906,17 @@ class SharedReplicaObjective(optimizer.Addable):
                 # timeout must not erase CMA-ES's ordering among otherwise
                 # useful outer candidates.
                 loss_contributions.append(best_loss)
+                loss_breakdowns.append((fit_loss, penalty_loss))
+                penalty_values.append(local_penalties)
             results.append({
                 'replica': replica_identifier(replica),
                 'sample': str(replica.sample.sample_name),
                 'replica_number': str(replica.replica_number),
                 'loss': float(best_loss),
+                'fit_loss': fit_loss,
+                'penalty_loss': penalty_loss,
+                'penalty_values': (None if local_penalties is None
+                                   else [float(value) for value in local_penalties]),
                 'r2': (None if local_r2 is None or not np.isfinite(local_r2)
                        else float(local_r2)),
                 'r2_threshold_reached': threshold_reached,
@@ -900,9 +933,10 @@ class SharedReplicaObjective(optimizer.Addable):
             if show_live_local_progress:
                 print()
             r2_text = format_local_r2(local_r2)
-            penalty_text = (f', penalties {local_objective.penalty_count()}/'
+            penalty_text = (f', invalid evaluations {local_objective.penalty_count()}/'
                             f'{local_objective.evaluation_count()}')
             print(f'   {replica}: local best loss: {best_loss:8.3g}, '
+                  f'{checkpoint.format_loss_breakdown(local_objective)}'
                   f'best R2 = {r2_text}' + penalty_text)
             if failed_inner:
                 print(f'   failed inner runs: {failed_inner_runs}/'
@@ -936,8 +970,21 @@ class SharedReplicaObjective(optimizer.Addable):
         if not loss_contributions:
             print('   No successful inner runs; rejecting this outer candidate.')
             return optimizer.INVALID_OBJECTIVE_PENALTY
+        if all(fit_loss is not None for fit_loss, _ in loss_breakdowns):
+            self._last_loss_breakdown = tuple(np.mean(loss_breakdowns, axis=0))
+        if all(values is not None for values in penalty_values):
+            self._last_penalty_values = tuple(np.mean(penalty_values, axis=0))
         total_loss = np.mean(loss_contributions)
         return total_loss
+
+    def has_penalties(self):
+        return bool(self.objective_config.get('penalties'))
+
+    def last_loss_breakdown(self):
+        return self._last_loss_breakdown
+
+    def last_penalty_values(self):
+        return self._last_penalty_values
 
     def last_weighted_mse(self):
         return self._last_weighted_mse
@@ -967,6 +1014,7 @@ def fit(replicas, shared_parameters, shared_names, local_template,
     model_version = current_version()
     if objective is None:
         objective = objective_config()
+    objective = hashing.normalize_objective_config(objective)
     fixed_parameters = {} if fixed_parameters is None else fixed_parameters
     outer_algorithm = {} if outer_algorithm is None else dict(outer_algorithm)
     local_algorithm = {} if local_algorithm is None else dict(local_algorithm)
@@ -994,7 +1042,7 @@ def fit(replicas, shared_parameters, shared_names, local_template,
     if prepared_local_parameters is None:
         prepared_local_parameters = prepare_local_parameters(
             replicas, local_template, shared_names, fixed_parameters, model_id,
-            local_best, checkpoint_source)
+            local_best, checkpoint_source, loss_id=hashing.build_loss_id(objective))
     outer_objective = SharedReplicaObjective(
         replicas, shared_parameters, local_template, shared_names, fixed_parameters,
         pathways, normalized_parameters, objective, local_algorithm,
@@ -1096,6 +1144,7 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(
         prog='fit_replicas',
         description='Jointly fit replicas with independently selectable outer and inner DE/CMA-ES searches.')
+    user_input.add_penalty_arguments(parser)
     parser.add_argument('--shared', nargs='+', required=True,
                         help='Shared parameter names or globs, e.g. Hydro_v_max M_*.')
     parameter_source = parser.add_mutually_exclusive_group()
@@ -1191,6 +1240,7 @@ def parse_args(argv=None):
                         help=('stop integrations when CO2 or CH4 exceeds a '
                               'replica-specific runaway limit; disabled by default'))
     args = parser.parse_args(argv)
+    args.penalties = user_input.parse_penalty_arguments(args, parser)
     if {mode.casefold() for mode in selection.alternatives(args.fit_modes)} - {'multi'}:
         parser.error('--fit-mode must be multi for a joint fit.')
     if args.random is not None and args.random <= 0:
@@ -1234,6 +1284,7 @@ def parse_args(argv=None):
 
 def run(args):
     version = current_version()
+    objective = objective_config(getattr(args, 'penalties', ()))
     dataset = data.get_data_before_day()
     replicas = select_replicas(
         dataset, args.samples, args.replicas, args.sites, args.origins, args.depth,
@@ -1273,7 +1324,7 @@ def run(args):
     fixed_parameters = {**default_fixed, **args.fixed}
     if args.shared_checkpoint_bounds:
         shared_parameters, qualifying = shared_bounds_from_checkpoints(
-            shared_names, pathways=pathways, objective=objective_config(),
+            shared_names, pathways=pathways, objective=objective,
             r2_threshold=args.r2_threshold,
             source_directory=args.checkpoint_source, 
             version = version)
@@ -1293,12 +1344,12 @@ def run(args):
                 only_structure=True))
     prepared_local_parameters = prepare_local_parameters(
         replicas, template, shared_names, fixed_parameters, model_id,
-        args.local_best, args.checkpoint_source)
+        args.local_best, args.checkpoint_source, loss_id=hashing.build_loss_id(objective))
     outer_algorithm_name = ALGORITHM_CHOICES[args.outer_algorithm]
     local_algorithm_name = ALGORITHM_CHOICES[args.local_algorithm]
     print_setup_summary(
         replicas, pathways, args.omit, shared_names, shared_parameters,
-        prepared_local_parameters, fixed_parameters, objective_config(), qualifying,
+        prepared_local_parameters, fixed_parameters, objective, qualifying,
         args.local_best, args.local_max_evaluations, args.local_r2_threshold,
         args.local_loss_threshold, args.max_failed_inner_runs,
         args.local_workers, args.resume,
@@ -1332,7 +1383,7 @@ def run(args):
     local_algorithm['max_evaluations'] = args.local_max_evaluations
     return fit(
         replicas, shared_parameters, shared_names, template, fixed_parameters,
-        pathways=pathways, objective=objective_config(), outer_algorithm=outer_algorithm,
+        pathways=pathways, objective=objective, outer_algorithm=outer_algorithm,
         local_algorithm=local_algorithm, local_best=args.local_best,
         checkpoint_source=args.checkpoint_source, store_checkpoints=True,
         prepared_local_parameters=prepared_local_parameters,

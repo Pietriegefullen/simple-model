@@ -37,8 +37,10 @@ import parameters
 import checkpoint_report as report
 import converted_checkpoint
 import plot_checkpoint
+from checkpoint import evaluation_metadata
 from checkpoint_io import checkpoint_id, replay_inputs, resolve_checkpoint
 from fit_sample import run
+from hashing import DEFAULT_TOC_MINIMUM_FRACTION, TERMINAL_POOL_MAX_PENALTY, TERMINAL_POOL_PENALTY
 from model_factory import build_model
 
 
@@ -90,6 +92,10 @@ class FailedCheckpoint:
     @property
     def model_id(self):
         return (self.filename_metadata or {}).get('model_id', '?')
+
+    @property
+    def loss_id(self):
+        return (self.filename_metadata or {}).get('loss_id', '?')
 
     @property
     def run_id(self):
@@ -154,6 +160,7 @@ def load_checkpoint(identifier):
     checkpoint_name = f"cp-{identifier}" if identifier is not None else source.name
     metadata = {'replicas': contents.get('replicas', [])} \
         if isinstance(contents, dict) else {}
+    metadata.update(report.saved_score_metadata(contents))
     converted_metadata = converted_checkpoint.metadata_for_document(contents)
     if converted_metadata is not None:
         metadata.update(converted_metadata)
@@ -194,6 +201,7 @@ def checkpoint_details(checkpoint) -> str:
         ('Checkpoint ID', checkpoint.id),
         ('Format', 'Converted, litre-normalized' if converted else 'Saved checkpoint'),
         ('Loss', f'{checkpoint.loss:.12g}'),
+        ('Loss ID', checkpoint_filter_value(checkpoint, 'loss_id')),
         ('Source model version',
          (metadata or {}).get('converted_checkpoint', {}).get(
              'source_model_version', checkpoint.run_config['model'].get('version', '?'))),
@@ -212,6 +220,50 @@ def checkpoint_details(checkpoint) -> str:
             ('Normalized parameters', normalized),
         ) + fields[2:]
     return '\n'.join(f'{label}: {value}' for label, value in fields)
+
+
+def checkpoint_scores(checkpoint, replayed=None):
+    """Prefer archived scores and fill missing fields from a matching replay."""
+    scores = dict(replayed or {})
+    saved = report.saved_score_metadata(checkpoint.metadata or {})
+    scores.update({key: value for key, value in saved.items() if value is not None})
+    return scores
+
+
+def checkpoint_score_text(checkpoint, replayed=None):
+    if checkpoint is None:
+        return "Select a checkpoint to see fit scores."
+
+    def format_score(value, digits='.8g'):
+        try:
+            numeric = float(value)
+        except (TypeError, ValueError):
+            return '—'
+        return format(numeric, digits) if math.isfinite(numeric) else '—'
+
+    scores = checkpoint_scores(checkpoint, replayed)
+    penalties = checkpoint.run_config.get('objective', {}).get('penalties') or ()
+    total_penalty = scores.get('penalty_loss', None if penalties else 0.)
+    lines = [checkpoint.id, f'Total loss  {format_score(checkpoint.loss)}',
+             f'Total penalty  {format_score(total_penalty)}',
+             f'Fit R²  {format_score(scores.get("fit_r2"), ".4f")}']
+    if len(penalties) > 1:
+        values = scores.get('penalty_values') or ()
+        if values and not (checkpoint.metadata or {}).get('penalty_values'):
+            lines.append('Penalty breakdown from replay')
+        for index, config in enumerate(penalties):
+            label = config.get('type', 'Penalty')
+            if label == TERMINAL_POOL_PENALTY:
+                pool = config.get('pool', 'TOC')
+                threshold = float(config.get('minimum_fraction', DEFAULT_TOC_MINIMUM_FRACTION))
+                label = f'{pool} ≥ {100 * threshold:g}%'
+            elif label == TERMINAL_POOL_MAX_PENALTY:
+                pool = config.get('pool', 'Acetate')
+                threshold = float(config['maximum_fraction'])
+                label = f'{pool} ≤ {100 * threshold:g}%'
+            value = values[index] if index < len(values) else None
+            lines.append(f'{index + 1}. {label}  {format_score(value)}')
+    return '\n'.join(lines)
 
 
 def replay_model_settings(checkpoint):
@@ -240,12 +292,14 @@ def manual_converted_result(checkpoint, model_run):
 
 
 def checkpoint_label(checkpoint, hidden=(), details=True) -> str:
-    """Show useful catalogue metadata, omitting dimensions already filtered."""
+    """Keep the loss ID visible in both compact and filtered catalogue rows."""
+    loss_id = checkpoint_filter_value(checkpoint, 'loss_id')
     if is_failed_checkpoint(checkpoint):
-        return f"[ERROR] {checkpoint.id}: {checkpoint.error}"
+        label = f"[ERROR] {checkpoint.id}: {checkpoint.error}"
+        return label if loss_id == '?' else f"{label}  |  {loss_id}"
     hidden = set(hidden)
     fields = [] if "checkpoint_id" in hidden else [f"{checkpoint.id}"]
-    fields.append(f"loss {checkpoint.loss:.7g}")
+    fields.extend(("loss ID ?" if loss_id == '?' else loss_id, f"loss {checkpoint.loss:.7g}"))
     if not details:
         return "  |  ".join(fields)
     sample, replica = checkpoint.replica
@@ -265,6 +319,11 @@ def checkpoint_label(checkpoint, hidden=(), details=True) -> str:
 
 def checkpoint_filter_value(checkpoint, name):
     """Return one catalogue field, calculating an ID only if it is requested."""
+    if name == 'loss_id':
+        try:
+            return getattr(checkpoint, 'loss_id', '?')
+        except (KeyError, TypeError, ValueError):
+            return '?'
     if is_failed_checkpoint(checkpoint):
         values = {
             'model_version': '',
@@ -517,6 +576,7 @@ class ModelInspector(ttk.Frame):
         # Each persisted checkpoint is replayed at most once per catalogue
         # load.  Comparison selections then only assemble cached run logs.
         self._saved_result_cache = {}
+        self._saved_scores = {}
         self._result_cache = {}
 
         self._build()
@@ -552,11 +612,12 @@ class ModelInspector(ttk.Frame):
 
     def _build_catalogue(self, parent):
         panel = ttk.LabelFrame(parent, text="Checkpoints", padding=6)
-        panel.rowconfigure(2, weight=1)
+        panel.rowconfigure(3, weight=1)
         panel.columnconfigure(0, weight=1)
 
         self.filters = {name: tk.StringVar() for name in (
-            "model_version", "sample", "replica", "fit_mode", "model_id", "checkpoint_id", "run_id")}
+            "model_version", "sample", "replica", "fit_mode", "model_id", "loss_id",
+            "checkpoint_id", "run_id")}
         filter_row = ttk.Frame(panel)
         filter_row.grid(row=0, column=0, sticky="ew")
         filter_row.columnconfigure(1, weight=1)
@@ -566,14 +627,24 @@ class ModelInspector(ttk.Frame):
                 ("Replica", self.filters["replica"]),
                 ("Fit mode", self.filters["fit_mode"]),
                 ("Model ID", self.filters["model_id"]),
+                ("Loss ID", self.filters["loss_id"]),
                 ("Checkpoint ID", self.filters["checkpoint_id"]),
                 ("Run ID", self.filters["run_id"]))):
             ttk.Label(filter_row, text=label).grid(row=row, column=0, sticky="w", padx=(0, 4))
             entry = ttk.Entry(filter_row, textvariable=variable, width=20)
             entry.grid(row=row, column=1, sticky="ew", pady=1)
             entry.bind("<KeyRelease>", lambda _: self.schedule_filter())
+        scores = ttk.LabelFrame(panel, text="Fit scores", padding=5)
+        scores.grid(row=1, column=0, sticky="ew", pady=(5, 0))
+        scores.columnconfigure(0, weight=1)
+        self.checkpoint_score_label = ttk.Label(
+            scores, text=checkpoint_score_text(None), justify="left", wraplength=225)
+        self.checkpoint_score_label.grid(row=0, column=0, sticky="w")
+        self.compute_joint_scores = ttk.Button(
+            scores, text="Compute fit scores", command=self._compute_joint_scores)
+
         options = ttk.Frame(panel)
-        options.grid(row=1, column=0, sticky="ew", pady=5)
+        options.grid(row=2, column=0, sticky="ew", pady=5)
         options.columnconfigure(1, weight=1)
         self.best_per_run = tk.BooleanVar(value=False)
         ttk.Checkbutton(options, text="Best loss per run", variable=self.best_per_run,
@@ -595,13 +666,15 @@ class ModelInspector(ttk.Frame):
 
         self.catalogue = tk.Listbox(panel, selectmode="extended", exportselection=False,
                                     width=21, height=28)
-        self.catalogue.grid(row=2, column=0, sticky="nsew")
+        self.catalogue.grid(row=3, column=0, sticky="nsew")
         self.catalogue.bind("<<ListboxSelect>>", self._checkpoint_selected)
         scroll = ttk.Scrollbar(panel, orient="vertical", command=self.catalogue.yview)
-        scroll.grid(row=2, column=1, sticky="ns")
-        self.catalogue.configure(yscrollcommand=scroll.set)
+        scroll.grid(row=3, column=1, sticky="ns")
+        horizontal_scroll = ttk.Scrollbar(panel, orient="horizontal", command=self.catalogue.xview)
+        horizontal_scroll.grid(row=4, column=0, sticky="ew")
+        self.catalogue.configure(yscrollcommand=scroll.set, xscrollcommand=horizontal_scroll.set)
         self.catalogue_status = ttk.Label(panel, text="Loading checkpoint catalogue…")
-        self.catalogue_status.grid(row=3, column=0, sticky="w", pady=(5, 0))
+        self.catalogue_status.grid(row=5, column=0, sticky="w", pady=(5, 0))
         return panel
 
     def _build_parameters(self, parent):
@@ -708,9 +781,10 @@ class ModelInspector(ttk.Frame):
             self.checkpoints = merge_reloaded_sources(
                 self.checkpoints, [*reloaded, *failed_entries], scope)
             scope_directories = {Path(directory) for directory in scope}
-            for source in tuple(self._saved_result_cache):
+            for source in self._saved_result_cache.keys() | self._saved_scores.keys():
                 if Path(source).parent in scope_directories:
                     self._saved_result_cache.pop(source, None)
+                    self._saved_scores.pop(source, None)
             self._clear_caches()
         self.failed_checkpoints = sum(
             is_failed_checkpoint(checkpoint) for checkpoint in self.checkpoints)
@@ -787,6 +861,7 @@ class ModelInspector(ttk.Frame):
         if len(self.displayed) < len(self.filtered):
             text += f" (showing first {len(self.displayed)}; refine the filters)"
         self.catalogue_status.configure(text=text)
+        self._update_checkpoint_scores()
         self._update_parameter_comparisons()
 
     def selected_catalogue_entries(self):
@@ -819,8 +894,33 @@ class ModelInspector(ttk.Frame):
         selected = self.selected_checkpoints()
         if selected and selected[0] is not self.active_checkpoint:
             self.active_checkpoint = selected[0]
+            self._update_checkpoint_scores()
             self.load_parameters(self.active_checkpoint)
         self._update_parameter_comparisons()
+
+    def _update_checkpoint_scores(self):
+        checkpoint = self.active_checkpoint
+        replayed = None if checkpoint is None else self._saved_scores.get(checkpoint.source)
+        self.checkpoint_score_label.configure(text=checkpoint_score_text(checkpoint, replayed))
+        self.compute_joint_scores.grid_remove()
+        if checkpoint is not None and checkpoint.multi_replica_results and replayed is None:
+            scores = checkpoint_scores(checkpoint)
+            penalties = checkpoint.run_config.get('objective', {}).get('penalties') or ()
+            if (scores.get('fit_r2') is None
+                    or (penalties and scores.get('penalty_loss') is None)
+                    or (len(penalties) > 1 and not scores.get('penalty_values'))):
+                self.compute_joint_scores.grid(row=1, column=0, sticky="w", pady=(4, 0))
+
+    def _compute_joint_scores(self):
+        checkpoint = self.active_checkpoint
+        try:
+            if self.dataset is None:
+                self.dataset = data.get_data_before_day()
+            self._saved_scores[checkpoint.source] = report.replay_joint_scores(
+                checkpoint, self.dataset)
+            self._update_checkpoint_scores()
+        except Exception as error:
+            messagebox.showerror("Could not compute fit scores", str(error))
 
     def _update_parameter_comparisons(self):
         """Use the same selection order for catalogue colours, sliders and plots."""
@@ -1029,6 +1129,7 @@ class ModelInspector(ttk.Frame):
         self._result_cache.clear()
         if saved:
             self._saved_result_cache.clear()
+            self._saved_scores.clear()
 
     def _saved_result(self, checkpoint):
         """Replay a saved checkpoint once, then reuse its logged trajectories."""
@@ -1037,13 +1138,16 @@ class ModelInspector(ttk.Frame):
             return cached
         if self.dataset is None:
             self.dataset = data.get_data_before_day()
+        converted = is_converted_checkpoint(checkpoint)
         result = (
             plot_checkpoint.CheckpointPlot(
                 checkpoint, converted_checkpoint.replay(checkpoint, self.dataset))
-            if is_converted_checkpoint(checkpoint)
-            else plot_checkpoint.replay_saved_checkpoint(checkpoint)
+            if converted
+            else plot_checkpoint.replay_saved_checkpoint(checkpoint, score_fit=True)
         )
         self._saved_result_cache[checkpoint.source] = result
+        if not converted:
+            self._saved_scores[checkpoint.source] = evaluation_metadata(result.model_run[1])
         return result
 
     def _result_cache_key(self):
@@ -1066,6 +1170,7 @@ class ModelInspector(ttk.Frame):
         if not selected and self.active_checkpoint is not None:
             selected = [self.active_checkpoint]
         results = [self._saved_result(checkpoint) for checkpoint in selected]
+        self._update_checkpoint_scores()
         if self.include_manual.get() and self.active_checkpoint is not None:
             results.append(self._manual_result())
         self._result_cache[cache_key] = results

@@ -5,6 +5,7 @@ from pathlib import Path
 import numpy as np
 
 import candidate_selection as selection
+import hashing
 from checkpoint_io import load_checkpoint_document, resolve_checkpoint
 from converted_checkpoint import metadata_for_document, replay_spec
 from USER_VARIABLES import CONVERTED_CHECKPOINTS_DIRECTORY
@@ -32,6 +33,50 @@ def parse(value):
     
     return value
 
+def add_penalty_arguments(parser):
+    parser.add_argument('--toc-penalty', nargs='?', type=float, const=1., metavar='WEIGHT',
+                        help='Penalize a low final TOC fraction (default weight when enabled: 1).')
+    parser.add_argument('--toc-minimum-fraction', type=float, metavar='FRACTION',
+                        help='Minimum fraction of initial TOC with --toc-penalty (default: 0.97).')
+    parser.add_argument('--acetate-maximum-percent', type=float, metavar='PERCENT',
+                        help='Penalize final acetate above this percentage of initial acetate (e.g. 25).')
+    parser.add_argument('--acetate-penalty-weight', type=float, metavar='WEIGHT',
+                        help='Weight for --acetate-maximum-percent (default: 1).')
+
+
+def parse_penalty_arguments(args, parser):
+    penalties = []
+    weight = args.toc_penalty
+    minimum = args.toc_minimum_fraction
+    if weight is None:
+        if minimum is not None:
+            parser.error('--toc-minimum-fraction requires --toc-penalty.')
+    else:
+        if not np.isfinite(weight) or weight <= 0.:
+            parser.error('--toc-penalty weight must be finite and positive.')
+        if minimum is None:
+            minimum = hashing.DEFAULT_TOC_MINIMUM_FRACTION
+        if not 0. <= minimum <= 1.:
+            parser.error('--toc-minimum-fraction must be between 0 and 1.')
+        penalties.append({'type': hashing.TERMINAL_POOL_PENALTY,
+                          'minimum_fraction': minimum, 'weight': weight})
+
+    maximum = args.acetate_maximum_percent
+    weight = args.acetate_penalty_weight
+    if maximum is None:
+        if weight is not None:
+            parser.error('--acetate-penalty-weight requires --acetate-maximum-percent.')
+    else:
+        if not np.isfinite(maximum) or maximum < 0.:
+            parser.error('--acetate-maximum-percent must be finite and nonnegative.')
+        if weight is not None and (not np.isfinite(weight) or weight <= 0.):
+            parser.error('--acetate-penalty-weight must be finite and positive.')
+        penalties.append({'type': hashing.TERMINAL_POOL_MAX_PENALTY,
+                          'maximum_fraction': maximum / 100.,
+                          'weight': 1. if weight is None else weight})
+    return penalties
+
+
 def parse_args_fit(argv=None):
     parser = argparse.ArgumentParser(
                         prog='fit_sample',
@@ -40,6 +85,7 @@ def parse_args_fit(argv=None):
     parser.add_argument('sample', type=int, nargs='?')
     parser.add_argument('validation_replica', type=int, nargs='?')
     selection.add_arguments(parser, checkpoints=False, fit_modes=('single', 'split'))
+    add_penalty_arguments(parser)
     parameter_source = parser.add_mutually_exclusive_group()
     parameter_source.add_argument(
         '--default', action='store_true',
@@ -96,6 +142,7 @@ def parse_args_fit(argv=None):
                         help='checkpoint JSON to use as the initial parameters')
     
     args = parser.parse_args(argv)
+    args.penalties = parse_penalty_arguments(args, parser)
 
     if (args.sample is None) != (args.validation_replica is None):
         parser.error('Supply both positional SAMPLE and REPLICA, or use candidate filters.')

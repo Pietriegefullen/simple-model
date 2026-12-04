@@ -195,7 +195,7 @@ def fit(chosen, objective_config, algo_config, init_config, model_version,
         checkpoint_confirmation = None, 
         call_limit = None,
         skip_existing_r2 = None,
-        fixed_arguments=()):
+        fixed_arguments=(), score_fit=False):
     # get sample from dataset
     dataset = data.get_data_before_day()
     sample = dataset[chosen['sample']]
@@ -233,6 +233,7 @@ def fit(chosen, objective_config, algo_config, init_config, model_version,
     if 'best_N' in init_config and not init_config['best_N'] is None:
         model_id = hashing.build_model_id(pathway_model.get_config(only_structure = True))
         init_config['model'] = model_id
+        init_config['loss_id'] = hashing.build_loss_id(objective_config)
 
     legacy_path = None
     loaded_parameters = parameters.load_parameters(
@@ -325,6 +326,7 @@ def fit(chosen, objective_config, algo_config, init_config, model_version,
             # resulting R² combines the replica-specific logs of split fits.
             total_objective._call(initial_parameters, transformed = False)
             existing_best_r2 = total_objective.last_R2()
+            r2_text = 'n/a' if existing_best_r2 is None else f'{existing_best_r2:.2f}'
             # Command-line overrides define this fit and must take precedence
             # over the values saved by an earlier checkpoint.
             for p_name, p_value in chosen['parameter_override'].items():
@@ -333,10 +335,12 @@ def fit(chosen, objective_config, algo_config, init_config, model_version,
             print('Loaded existing best checkpoint '
                   f'{os.path.basename(checkpoint_file)} '
                   f'(loss {float(checkpoint_data["total_loss"]):.6g}, '
-                  f'R2 {existing_best_r2:.2f})')
+                  f'R2 {r2_text})')
             if (skip_existing_r2 is not None
                     and existing_best_r2 is not None
-                    and existing_best_r2 > skip_existing_r2):
+                    and existing_best_r2 > skip_existing_r2
+                    and (not total_objective.has_penalties()
+                         or total_objective.last_loss_breakdown()[1] == 0.)):
                 raise ExistingFitGoodEnough(existing_best_r2)
 
         total_objective.add_callback(checkpoint_callback)
@@ -357,7 +361,7 @@ def fit(chosen, objective_config, algo_config, init_config, model_version,
         t_eval = None
         if t_start is None:
             t_start = 0
-        if not t_end is None:
+        if t_end is not None and not score_fit and not total_objective.has_penalties():
             t_eval = np.arange(t_start, t_end)
         total_objective(initial_parameters, transformed = False, t_eval = t_eval)
         print()
@@ -408,6 +412,8 @@ def fit_candidate(args, replica, mode):
             'transform':                {'CO2': ['normalize'],
                                          'CH4': ['log', 'normalize']},
             }
+    if getattr(args, 'penalties', None):
+        objective_config['penalties'] = args.penalties
     
     algo_options = {}
     if algorithm_name in {'differential_evolution', 'cma_es'}:

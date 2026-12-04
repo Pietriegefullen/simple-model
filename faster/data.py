@@ -612,6 +612,10 @@ class Replica():
         
     def initial_TOC(self): # reines C (schwerverfügbar, nur Hydrolyse)
         # micro-mol per g dw
+        
+        # sample.TOC is fraction of soil (gdw) which is carbon?
+        # TODO => if that is so, we need to multiply with dry_weight
+            
         return (1-DOC_per_TOC)*(10**6)*self.sample.TOC/CONSTANTS.MOLAR_MASS_C_g_mol
 
     def initial_DOC(self): # reines C, verfügbar (Fermentations)
@@ -884,6 +888,7 @@ if __name__ == '__main__':
 
         for replica in sample.replicas:
             print(replica)
+            print('   ' + str(replica.sample.TOC*replica.dry_weight), 'g C/replica')
             #continue
             L_per_gdw = (replica.water_content*1e-3)/replica.dry_weight # L/gdw
             L.append(L_per_gdw)

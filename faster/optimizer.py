@@ -15,6 +15,7 @@ from data import compute_rate
 import parameters
 import USER_VARIABLES
 import checkpoint
+import hashing
 
 
 # Optimisers require finite objective values.  This penalty is large enough
@@ -51,6 +52,15 @@ class _IndexedObjective:
         return index, self.objective(candidate)
 
 
+class _CheckpointEvaluation:
+    def __init__(self, objective):
+        self.objective = objective
+
+    def __call__(self, candidate):
+        value = self.objective(candidate)
+        return value, checkpoint.evaluation_metadata(self.objective)
+
+
 def r2(predicted, measured, log = False):
     predicted = np.squeeze(predicted)
     measured = np.squeeze(measured)
@@ -82,6 +92,23 @@ def mse(true, pred):
 
 def build_objective_function(pathway_model, replicas, objective_config, t_start = 0, t_end = None):
     import parameters
+    objective_config = hashing.normalize_objective_config(objective_config)
+    penalties = []
+    terminal_penalties = {
+        hashing.TERMINAL_POOL_PENALTY: ('minimum_fraction', TerminalPoolFractionPenalty),
+        hashing.TERMINAL_POOL_MAX_PENALTY: ('maximum_fraction', TerminalPoolMaximumFractionPenalty),
+    }
+    for config in objective_config.get('penalties', ()):
+        penalty_type = config.get('type')
+        if penalty_type not in terminal_penalties:
+            raise ValueError(f'Unknown penalty type {penalty_type!r}')
+        fraction_field, penalty_class = terminal_penalties[penalty_type]
+        if config['time'] != 'incubation_end':
+            raise ValueError(f"Unknown penalty evaluation time {config['time']!r}")
+        extra_fields = config.keys() - {'type', 'pool', 'time', fraction_field, 'weight'}
+        if extra_fields:
+            raise ValueError(f'Unknown penalty fields: {sorted(extra_fields)}')
+        penalties.append((penalty_class(config['pool'], config.get(fraction_field)), config['weight']))
     if not isinstance(replicas, (list, tuple)):
         replicas = [replicas]
     replica_objectives = []
@@ -111,6 +138,8 @@ def build_objective_function(pathway_model, replicas, objective_config, t_start 
                                         t_start = t_start,
                                         t_end = t_end)
             replica_objective.add_loss(pool_loss, objective_config['loss_weight'][pool])
+        for penalty, weight in penalties:
+            replica_objective.add_penalty(penalty, weight)
         replica_objectives.append(replica_objective)
     total_objective = sum(replica_objectives)
 
@@ -281,6 +310,82 @@ def get_loss_function(pool, reduction = 'mse', transform = None,
                 transform = transform, 
                 t_start = t_start, t_end = t_end)
 
+
+class Penalty(ABC):
+    """A trajectory contribution independent of measurement residuals."""
+
+    @abstractmethod
+    def t_eval(self, replica):
+        """Return the simulation times required by this penalty."""
+
+    @abstractmethod
+    def __call__(self, replica, run_log):
+        """Return the unweighted penalty for one replica."""
+
+
+class TerminalPoolPenalty(Penalty):
+    def __init__(self, pool):
+        self.pool = pool
+
+    def t_eval(self, replica):
+        days = np.asarray(replica['days'])
+        days = days[np.isfinite(days)]
+        if not days.size:
+            raise NonFiniteLoss(f'{self.pool} penalty requires an incubation endpoint')
+        return np.array([0., np.max(days)])
+
+    def _pool_endpoints(self, replica, run_log):
+        start, end = self.t_eval(replica)
+        if self.pool not in run_log.keys():
+            raise NonFiniteLoss(f'{self.pool} is missing from the simulation log')
+        times, values = (np.asarray(series) for series in run_log[self.pool])
+        initial = values[times == start]
+        final = values[times == end]
+        if initial.size != 1 or final.size != 1:
+            raise NonFiniteLoss(f'{self.pool} was not logged at both penalty times')
+        initial, final = float(initial[0]), float(final[0])
+        if not np.isfinite(initial) or initial < 0. or not np.isfinite(final):
+            raise NonFiniteLoss(f'{self.pool} penalty requires a nonnegative initial pool and finite endpoints')
+        return initial, final
+
+
+class TerminalPoolFractionPenalty(TerminalPoolPenalty):
+    def __init__(self, pool='TOC', minimum_fraction=hashing.DEFAULT_TOC_MINIMUM_FRACTION):
+        super().__init__(pool)
+        if minimum_fraction is None or not 0. <= minimum_fraction <= 1.:
+            raise ValueError('The minimum pool fraction must be between 0 and 1.')
+        self.minimum_fraction = minimum_fraction
+
+    def __call__(self, replica, run_log):
+        initial, final = self._pool_endpoints(replica, run_log)
+        if initial == 0.:
+            raise NonFiniteLoss(f'{self.pool} penalty requires a positive initial pool')
+        shortfall = max(0., self.minimum_fraction - final / initial)
+        return shortfall * shortfall
+
+    def __str__(self):
+        return f'{self.pool} final fraction ≥ {self.minimum_fraction:g}'
+
+
+class TerminalPoolMaximumFractionPenalty(TerminalPoolPenalty):
+    def __init__(self, pool, maximum_fraction):
+        super().__init__(pool)
+        if maximum_fraction is None or not np.isfinite(maximum_fraction) or maximum_fraction < 0.:
+            raise ValueError('The maximum pool fraction must be finite and nonnegative.')
+        self.maximum_fraction = maximum_fraction
+
+    def __call__(self, replica, run_log):
+        initial, final = self._pool_endpoints(replica, run_log)
+        excess = max(0., final - self.maximum_fraction * initial)
+        # Objective logs chemical pools in µmol/g dry weight. A 1 µmol/g
+        # scale floor keeps the score finite and continuous at zero initial pool.
+        scaled_excess = excess / max(initial, 1.)
+        return scaled_excess * scaled_excess
+
+    def __str__(self):
+        return f'{self.pool} final ≤ {100 * self.maximum_fraction:g}% of initial'
+
+
 class Addable():
     def __init__(self, left = None, right = None):
         self._left = left
@@ -304,6 +409,29 @@ class Addable():
 
     def loss_contributions(self):
         return self._left.loss_contributions() + self._right.loss_contributions()
+
+    def has_penalties(self):
+        return (self._left is not None
+                and (self._left.has_penalties() or self._right.has_penalties()))
+
+    def last_loss_breakdown(self):
+        """Return fit loss and weighted penalties from the last evaluation."""
+        if self._left is None:
+            return None, None
+        parts = [objective.last_loss_breakdown() for objective in (self._left, self._right)]
+        if any(fit_loss is None for fit_loss, _ in parts):
+            return None, None
+        return tuple(sum(values) for values in zip(*parts))
+
+    def last_penalty_values(self):
+        """Return weighted contributions in objective configuration order."""
+        if self._left is None:
+            return None
+        left, right = (objective.last_penalty_values()
+                       for objective in (self._left, self._right))
+        if left is None or right is None or len(left) != len(right):
+            return None
+        return tuple(a + b for a, b in zip(left, right))
         
     def model(self):
         if hasattr(self, '_model'):
@@ -345,7 +473,7 @@ class Addable():
     def last_R2(self):
         """Return R² for the exact model evaluations that produced last loss."""
         mse_res, mse_tot = self.last_weighted_mse()
-        return None if mse_res is None or mse_tot is None else 1 - mse_res/mse_tot
+        return None if mse_res is None or mse_tot in (None, 0.) else 1 - mse_res/mse_tot
 
     def fit_replicas(self):
         return list({self._left.fit_replicas(), self._right.fit_replicas()})
@@ -478,6 +606,9 @@ class Objective(Addable):
         self._replica_weight = replica_weight
         
         self._loss_contributions = []
+        self._penalty_contributions = []
+        self._last_loss_breakdown = (None, None)
+        self._last_penalty_values = None
         self._last_weighted_mse = None
         self._penalty_count = 0
         self._penalty_counter = None
@@ -524,10 +655,26 @@ class Objective(Addable):
         assert callable(loss_function)
         self.loss_contributions().append((loss_function, loss_weight))
 
+    def add_penalty(self, penalty, weight=1.):
+        """Register a replica term built from the stored objective configuration."""
+        assert callable(penalty)
+        if weight is None or not np.isfinite(weight) or weight <= 0.:
+            raise ValueError('Penalty weights must be finite and positive.')
+        self._penalty_contributions.append((penalty, weight))
+
+    def has_penalties(self):
+        return bool(self._penalty_contributions)
+
+    def last_loss_breakdown(self):
+        return self._last_loss_breakdown
+
+    def last_penalty_values(self):
+        return self._last_penalty_values
+
     def t_eval(self):
         return np.unique(np.concatenate([
-            loss_function.t_eval(self._replica)
-            for loss_function, _ in self.loss_contributions()
+            contribution.t_eval(self._replica)
+            for contribution, _ in self.loss_contributions() + self._penalty_contributions
         ]))
 
     def weighted_mse(self, run_log):
@@ -548,6 +695,8 @@ class Objective(Addable):
         
     def _call(self, transformed_parameters, transformed = True, t_eval = None):
         self._last_evaluation_was_penalized = False
+        self._last_loss_breakdown = (None, None)
+        self._last_penalty_values = None
         if isinstance(transformed_parameters, parameters.ModelParameters):
             p_dict = transformed_parameters.as_dict()
             p_values = list(p_dict.values())
@@ -565,11 +714,23 @@ class Objective(Addable):
             t_eval = self.t_eval() if t_eval is None else t_eval
             run_log = self._model.predict(self._replica, t_eval = t_eval, reference = 'gdw')
 
-            replica_loss = 0
+            fit_loss, penalty_loss = 0., 0.
             if compute_loss:
+                penalty_values = []
                 for loss_function, loss_weight in self.loss_contributions():
-                    loss_value = loss_function(self._replica, run_log)
-                    replica_loss += loss_weight*loss_value
+                    fit_loss += loss_weight * loss_function(self._replica, run_log)
+                for penalty, weight in self._penalty_contributions:
+                    value = penalty(self._replica, run_log)
+                    if not np.isfinite(value) or value < 0.:
+                        raise NonFiniteLoss(f'{penalty} returned an invalid penalty')
+                    penalty_values.append(weight * value)
+                penalty_loss = sum(penalty_values)
+                if self.has_penalties() and not 0. <= fit_loss + penalty_loss < INVALID_OBJECTIVE_PENALTY:
+                    raise NonFiniteLoss('Total loss exceeds the usable objective range')
+                self._last_loss_breakdown = (self._replica_weight * fit_loss,
+                                             self._replica_weight * penalty_loss)
+                self._last_penalty_values = tuple(
+                    self._replica_weight * value for value in penalty_values)
         except NonFiniteLoss as error:
             self._last_evaluation_was_penalized = True
             if not self._suppress_penalty_warnings:
@@ -585,8 +746,7 @@ class Objective(Addable):
         # metrics now, while they still belong to this replica evaluation.
         self._last_weighted_mse = self.weighted_mse(run_log)
         
-        objective_value = self._replica_weight * replica_loss
-        return objective_value
+        return sum(self._last_loss_breakdown) if compute_loss else 0.
 
     def last_weighted_mse(self):
         return self._last_weighted_mse
@@ -613,7 +773,8 @@ class Objective(Addable):
             
             
         s_weight = format_weight(self._replica_weight)
-        s_loss = ' + '.join([format_weight(w) + str(l) for l,w in self.loss_contributions()])
+        s_loss = ' + '.join(format_weight(weight) + str(term)
+                            for term, weight in self.loss_contributions() + self._penalty_contributions)
         replica = str(self._replica.sample.sample_name) + '-' + str(self._replica.replica_number)
         s_replica = format_subscript(replica)
         
@@ -918,6 +1079,9 @@ class CMAEvolutionStrategy(Algorithm):
         current_restart_kind = None
         restart_best_loss = float('inf')
         restart_best_x = None
+        restart_best_evaluation = None
+        save_evaluation = isinstance(self._restart_checkpoint, checkpoint.CheckpointCallback)
+        evaluate = _CheckpointEvaluation(objective) if save_evaluation else objective
         if self._state_checkpoint is not None:
             saved_state = self._state_checkpoint.load()
             if isinstance(saved_state, dict):
@@ -950,6 +1114,7 @@ class CMAEvolutionStrategy(Algorithm):
                     restart_best_loss = saved_state.get(
                         'restart_best_loss', restart_best_loss)
                     restart_best_x = saved_state.get('restart_best_x')
+                    restart_best_evaluation = saved_state.get('restart_best_evaluation')
                     # pycma's default sampler uses NumPy's legacy global RNG.
                     # Restoring it makes the next ``ask`` identical to an
                     # uninterrupted run, rather than merely warm-started.
@@ -980,6 +1145,7 @@ class CMAEvolutionStrategy(Algorithm):
                 'restart_kind': current_restart_kind,
                 'restart_best_loss': restart_best_loss,
                 'restart_best_x': restart_best_x,
+                'restart_best_evaluation': restart_best_evaluation,
                 'numpy_random_state': np.random.get_state(),
                 'strategy': strategy,
                 # ``strategy`` is saved after ``ask`` but before ``tell``
@@ -1030,6 +1196,7 @@ class CMAEvolutionStrategy(Algorithm):
                 if resumed_strategy is None:
                     restart_best_loss = float('inf')
                     restart_best_x = None
+                    restart_best_evaluation = None
                 if restart_kind == 'large' and resumed_strategy is None:
                     large_runs += 1
                 options = {
@@ -1050,6 +1217,16 @@ class CMAEvolutionStrategy(Algorithm):
                     resumed_strategy = None
                 else:
                     strategy = cma.CMAEvolutionStrategy(mean, run_sigma0, options)
+
+                print(
+                    f'\nCMA-ES {restart_strategy.upper()} run {restart + 1}/{restarts + 1} '
+                    f'({restart_kind}): dimension={dimension}, popsize={strategy.popsize}, '
+                    f'sigma0={strategy.sigma0:.6g}, sigma={strategy.sigma:.6g}, '
+                    f'seed={strategy.opts["seed"]}, tolx={strategy.opts["tolx"]:.6g}, '
+                    f'tolfun={strategy.opts["tolfun"]:.6g}, '
+                    f'workers={"auto" if workers == -1 else workers}, '
+                    f'max_evaluations={max_evaluations}, restart_multiplier={restart_multiplier}',
+                    flush=True)
 
                 while not strategy.stop():
                     continuing_pending = (
@@ -1089,7 +1266,8 @@ class CMAEvolutionStrategy(Algorithm):
                         for index, candidate in enumerate(candidates):
                             if losses[index] is not None:
                                 continue
-                            loss = objective(candidate)
+                            result = evaluate(candidate)
+                            loss, evaluation = result if save_evaluation else (result, None)
                             losses[index] = loss
                             evaluations += 1
                             if restart_kind == 'small':
@@ -1102,41 +1280,32 @@ class CMAEvolutionStrategy(Algorithm):
                             if np.isfinite(loss) and loss < restart_best_loss:
                                 restart_best_loss = float(loss)
                                 restart_best_x = population[index].copy()
+                                restart_best_evaluation = evaluation
                             if batch_size == population_size:
                                 save_state(strategy, restart, population, losses)
-                    elif self._worker_map is not None:
+                    else:
                         missing = [index for index, loss in enumerate(losses)
                                    if loss is None]
-                        mapped_losses = self._worker_map(
-                            objective, [candidates[index] for index in missing])
-                        for index, loss in zip(missing, mapped_losses):
+                        pending_candidates = [candidates[index] for index in missing]
+                        if self._worker_map is not None:
+                            results = self._worker_map(evaluate, pending_candidates)
+                        else:
+                            # Non-daemonic workers can start integration watchdogs.
+                            with ProcessPoolExecutor(
+                                    max_workers=None if workers == -1 else workers) as pool:
+                                results = list(pool.map(evaluate, pending_candidates))
+                        for index, result in zip(missing, results):
+                            loss, evaluation = result if save_evaluation else (result, None)
                             losses[index] = loss
+                            if np.isfinite(loss) and loss < restart_best_loss:
+                                restart_best_loss = float(loss)
+                                restart_best_x = population[index].copy()
+                                restart_best_evaluation = evaluation
                         evaluations += len(missing)
                         if restart_kind == 'small':
                             small_evaluations += len(missing)
                         else:
                             large_evaluations += len(missing)
-                        if batch_size == population_size:
-                            save_state(strategy, restart, population, losses)
-                    else:
-                        # ProcessPoolExecutor workers are non-daemonic, so a
-                        # model evaluation can run its short-lived integration
-                        # watchdog process.
-                        with ProcessPoolExecutor(
-                                max_workers=None if workers == -1 else workers) as pool:
-                            missing = [index for index, loss in enumerate(losses)
-                                       if loss is None]
-                            mapped_losses = pool.map(
-                                objective, [candidates[index] for index in missing])
-                        for index, loss in zip(missing, mapped_losses):
-                            losses[index] = loss
-                        evaluations += len(missing)
-                        if restart_kind == 'small':
-                            small_evaluations += len(missing)
-                        else:
-                            large_evaluations += len(missing)
-                        if batch_size == population_size:
-                            save_state(strategy, restart, population, losses)
                     losses = np.where(np.isfinite(losses), losses, INVALID_OBJECTIVE_PENALTY)
                     chosen = int(np.argmin(losses))
                     if losses[chosen] < best_loss:
@@ -1145,6 +1314,7 @@ class CMAEvolutionStrategy(Algorithm):
                     if losses[chosen] < restart_best_loss:
                         restart_best_loss = float(losses[chosen])
                         restart_best_x = population[chosen].copy()
+                        restart_best_evaluation = None
                     if batch_size == population_size:
                         save_state(strategy, restart, population, losses)
                     if batch_size == population_size:
@@ -1162,9 +1332,11 @@ class CMAEvolutionStrategy(Algorithm):
                         break
                 criteria = dict(strategy.stop())
                 if restart_best_x is not None and self._restart_checkpoint is not None:
+                    details = ({'evaluation': restart_best_evaluation}
+                               if save_evaluation else {})
                     self._restart_checkpoint.save_cma_restart_minimum(
                         variables, bounds[:, 0] + restart_best_x * widths,
-                        restart_best_loss, restart, restart_kind)
+                        restart_best_loss, restart, restart_kind, **details)
                 if criteria:
                     stop_reason = 'CMA-ES convergence criteria: ' + ', '.join(
                         f'{name}={value!r}' for name, value in criteria.items())

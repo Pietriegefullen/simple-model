@@ -62,6 +62,9 @@ def load_parameters(init_config, return_run_config = False, source_directory = N
     pl = '' if len(selected_candidates) == 1 else 's'
     print(f'selected {len(selected_candidates)} candidate{pl}')
     if len(selected_candidates) == 0:
+        if 'loss_id' in init_config:
+            raise ValueError(f"No compatible starting checkpoints for {init_config['loss_id']}. "
+                             'Use default parameters or select a specific starting checkpoint.')
         raise Exception()
     
     loaded_range, _, _, file_path = selected_candidates[0]
@@ -137,6 +140,8 @@ def get_candidates(init_config, source_directory = None):
 
     if 'model' in init_config:
         checks.append(check(('model',hashing.build_model_id), init_config['model']))
+    if 'loss_id' in init_config:
+        checks.append(check(('objective', hashing.build_loss_id), init_config['loss_id']))
 
     if 'sample' in init_config:
         checks.append(check(('chosen', 'sample'), init_config['sample']))
@@ -161,6 +166,8 @@ def get_candidates(init_config, source_directory = None):
             if not 'run_config' in check_data:
                 continue
             check_data['run_config']['source'] = file_path
+            if 'loss_id' in init_config and not isinstance(check_data['run_config'].get('objective'), dict):
+                continue
             if not all([ c(check_data['run_config']) for c in checks]): 
                 continue
             
