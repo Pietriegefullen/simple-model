@@ -33,15 +33,20 @@ def parse(value):
     
     return value
 
+TERMINAL_MAXIMUM_POOLS = ('Acetate', 'Fe3')
+
+
 def add_penalty_arguments(parser):
     parser.add_argument('--toc-penalty', nargs='?', type=float, const=1., metavar='WEIGHT',
                         help='Penalize a low final TOC fraction (default weight when enabled: 1).')
     parser.add_argument('--toc-minimum-fraction', type=float, metavar='FRACTION',
                         help='Minimum fraction of initial TOC with --toc-penalty (default: 0.97).')
-    parser.add_argument('--acetate-maximum-percent', type=float, metavar='PERCENT',
-                        help='Penalize final acetate above this percentage of initial acetate (e.g. 25).')
-    parser.add_argument('--acetate-penalty-weight', type=float, metavar='WEIGHT',
-                        help='Weight for --acetate-maximum-percent (default: 1).')
+    for pool in TERMINAL_MAXIMUM_POOLS:
+        flag = pool.lower()
+        parser.add_argument(f'--{flag}-maximum-percent', type=float, metavar='PERCENT',
+                            help=f'Penalize final {pool} above this percentage of initial {pool} (e.g. 25).')
+        parser.add_argument(f'--{flag}-penalty-weight', type=float, metavar='WEIGHT',
+                            help=f'Weight for --{flag}-maximum-percent (default: 1).')
 
 
 def parse_penalty_arguments(args, parser):
@@ -61,17 +66,20 @@ def parse_penalty_arguments(args, parser):
         penalties.append({'type': hashing.TERMINAL_POOL_PENALTY,
                           'minimum_fraction': minimum, 'weight': weight})
 
-    maximum = args.acetate_maximum_percent
-    weight = args.acetate_penalty_weight
-    if maximum is None:
-        if weight is not None:
-            parser.error('--acetate-penalty-weight requires --acetate-maximum-percent.')
-    else:
+    for pool in TERMINAL_MAXIMUM_POOLS:
+        flag = pool.lower()
+        maximum = getattr(args, f'{flag}_maximum_percent')
+        weight = getattr(args, f'{flag}_penalty_weight')
+        if maximum is None:
+            if weight is not None:
+                parser.error(f'--{flag}-penalty-weight requires --{flag}-maximum-percent.')
+            continue
         if not np.isfinite(maximum) or maximum < 0.:
-            parser.error('--acetate-maximum-percent must be finite and nonnegative.')
+            parser.error(f'--{flag}-maximum-percent must be finite and nonnegative.')
         if weight is not None and (not np.isfinite(weight) or weight <= 0.):
-            parser.error('--acetate-penalty-weight must be finite and positive.')
+            parser.error(f'--{flag}-penalty-weight must be finite and positive.')
         penalties.append({'type': hashing.TERMINAL_POOL_MAX_PENALTY,
+                          'pool': pool,
                           'maximum_fraction': maximum / 100.,
                           'weight': 1. if weight is None else weight})
     return penalties

@@ -10,6 +10,9 @@ Acetate
     darf sich in geringem Masse akkumulieren.
     => limit the terminmal pool value relative to initial?
 
+########################################
+
+
 DOC
 =====
     läuft immer leer

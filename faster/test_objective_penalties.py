@@ -50,6 +50,7 @@ class TrajectoryModel:
         pool_values = 100. * (1. - (1. - fraction) * t_eval / 3.)
         for pool in ('TOC', 'Acetate'):
             self.run_log.log(pool, t_eval, pool_values)
+        self.run_log.log('Fe3', t_eval, 200. - pool_values)
         for pool in ('CO2', 'CH4'):
             self.run_log.log(pool, t_eval, t_eval + 1.1)
         return self.run_log
@@ -84,9 +85,9 @@ class ObjectivePenaltyTest(unittest.TestCase):
                                    np.array([initial, 100., final, 100.]))}
                 self.assertAlmostEqual(penalty(Replica(), log), expected)
 
-    def test_fit_commands_configure_acetate_as_a_percentage_alongside_toc(self):
+    def test_fit_commands_configure_acetate_and_fe3_as_percentages_alongside_toc(self):
         options = ['--toc-penalty', '--acetate-maximum-percent', '25',
-                   '--acetate-penalty-weight', '2']
+                   '--acetate-penalty-weight', '2', '--fe3-maximum-percent', '50']
         sample = user_input.parse_args_fit(['--single', *options])
         joint = fit_replicas.parse_args(['--shared', 'Hydrolysis_v_max', *options])
         self.assertEqual(sample.penalties, joint.penalties)
@@ -94,16 +95,28 @@ class ObjectivePenaltyTest(unittest.TestCase):
         acetate = config['penalties'][1]
         self.assertEqual(acetate['pool'], 'Acetate')
         self.assertEqual(acetate['maximum_fraction'], .25)
+        iron = config['penalties'][2]
+        self.assertEqual(iron['pool'], 'Fe3')
+        self.assertEqual(iron['maximum_fraction'], .5)
+        self.assertEqual(iron['weight'], 1.)
         objective = optimizer.build_objective_function(self.model, Replica(), config, t_end=2.)
 
         objective([.8], transformed=False)
 
         np.testing.assert_array_equal(objective.t_eval(), [0., 1., 2., 3.])
         np.testing.assert_allclose(objective.last_penalty_values(),
-                                   [(.97 - .8) ** 2, 2. * (.8 - .25) ** 2])
+                                   [(.97 - .8) ** 2, 2. * (.8 - .25) ** 2, (1.2 - .5) ** 2])
         updated = copy.deepcopy(config)
         updated['penalties'][1]['maximum_fraction'] = .30
         self.assertNotEqual(hashing.build_loss_id(config), hashing.build_loss_id(updated))
+
+    def test_fe3_penalty_accepts_an_independent_weight(self):
+        args = user_input.parse_args_fit(
+            ['--single', '--fe3-maximum-percent', '0', '--fe3-penalty-weight', '4'])
+        self.assertEqual(args.penalties, [{
+            'type': hashing.TERMINAL_POOL_MAX_PENALTY,
+            'pool': 'Fe3', 'maximum_fraction': 0., 'weight': 4.,
+        }])
 
     def test_split_objective_adds_weighted_penalties_without_affecting_r2(self):
         replicas = [Replica(), Replica(.9)]

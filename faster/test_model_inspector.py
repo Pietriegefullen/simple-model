@@ -282,6 +282,28 @@ class InspectorFilterTest(unittest.TestCase):
 
 
 class InspectorScoresTest(unittest.TestCase):
+    def test_lists_a_single_penalty_even_when_its_value_is_zero(self):
+        checkpoint = checkpoint_report.checkpoint_from_document('cp-SCORES', {
+            'parameters': {}, 'total_loss': .25, 'penalty_loss': 0., 'penalty_values': [0.],
+            'run_config': {'objective': {'penalties': [
+                {'type': model_inspector.TERMINAL_POOL_MAX_PENALTY,
+                 'pool': 'Fe3', 'maximum_fraction': .5, 'weight': 2.}]}},
+        })
+
+        self.assertIn('1. Fe3 ≤ 50%  0 (weight 2)',
+                      model_inspector.checkpoint_score_text(checkpoint))
+
+    def test_older_checkpoint_uses_archived_total_for_its_only_penalty(self):
+        checkpoint = checkpoint_report.checkpoint_from_document('cp-SCORES', {
+            'parameters': {}, 'total_loss': .25, 'penalty_loss': .03,
+            'run_config': {'objective': {'penalties': [
+                {'type': model_inspector.TERMINAL_POOL_PENALTY}]}},
+        })
+
+        scores = model_inspector.checkpoint_score_text(checkpoint, {'penalty_values': [.04]})
+
+        self.assertIn('1. TOC ≥ 97%  0.03', scores)
+
     def test_displays_saved_total_and_fills_missing_breakdown_from_replay(self):
         config = {'type': model_inspector.TERMINAL_POOL_PENALTY}
         document = {

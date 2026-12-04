@@ -247,9 +247,13 @@ def checkpoint_score_text(checkpoint, replayed=None):
     lines = [checkpoint.id, f'Total loss  {format_score(checkpoint.loss)}',
              f'Total penalty  {format_score(total_penalty)}',
              f'Fit R²  {format_score(scores.get("fit_r2"), ".4f")}']
-    if len(penalties) > 1:
+    if penalties:
+        saved = checkpoint.metadata or {}
         values = scores.get('penalty_values') or ()
-        if values and not (checkpoint.metadata or {}).get('penalty_values'):
+        if (len(penalties) == 1 and not saved.get('penalty_values')
+                and saved.get('penalty_loss') is not None):
+            values = (saved['penalty_loss'],)
+        elif values and not saved.get('penalty_values'):
             lines.append('Penalty breakdown from replay')
         for index, config in enumerate(penalties):
             label = config.get('type', 'Penalty')
@@ -262,7 +266,9 @@ def checkpoint_score_text(checkpoint, replayed=None):
                 threshold = float(config['maximum_fraction'])
                 label = f'{pool} ≤ {100 * threshold:g}%'
             value = values[index] if index < len(values) else None
-            lines.append(f'{index + 1}. {label}  {format_score(value)}')
+            weight = float(config.get('weight', 1.))
+            weight_label = '' if weight == 1. else f' (weight {weight:g})'
+            lines.append(f'{index + 1}. {label}  {format_score(value)}{weight_label}')
     return '\n'.join(lines)
 
 
